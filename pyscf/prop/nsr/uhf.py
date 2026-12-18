@@ -47,7 +47,7 @@ def para(nsrobj, mo10=None, mo_coeff=None, mo_occ=None, shielding_nuc=None):
 
     mol = nsrobj.mol
     im, mass_center = rhf_nsr.inertia_tensor(mol)
-    nsr_para = rhf_nsr._safe_solve(im, nsr_para)
+    nsr_para = rhf_nsr._rotation_solve(im, nsr_para)
     unit = rhf_nsr._atom_gyro_list(mol)[shielding_nuc] * nist.ALPHA**2
     return numpy.einsum('ixy,i->ixy', nsr_para, unit)
 
@@ -80,13 +80,13 @@ if __name__ == '__main__':
     mf = scf.UHF(mol).run()
     rotg = mf.NSR()
     m = rotg.kernel()
-    print(m[1,0,0] - -274.44236312671563)
-    print(lib.finger(m) - 26.68194604747653)
+    print(m[1,0,0] - -276.48514325557244)
+    print(lib.finger(m) - 26.88053010863501)
 
     rotg.gauge_orig = (0,0,.917/lib.param.BOHR)
     m = rotg.kernel()
-    print(m[0,0,0] - 274.9496549281562)
-    print(lib.finger(m) - 96.22450556074686)
+    print(m[0,0,0] - 276.9959842408181)
+    print(lib.finger(m) - 97.01688097464245)
 
     mol.atom = '''C  ,  0.   0.   0.
                   O  ,  0.   0.   1.1283
@@ -97,8 +97,8 @@ if __name__ == '__main__':
     mf = scf.UHF(mol).run()
     rotg = NSR(mf)
     m = rotg.kernel()
-    print(m[0,0,0] - -34.6383402509185)
-    print(lib.finger(m) - -12.115914020554674)
+    print(m[0,0,0] - -33.37803109009797)
+    print(lib.finger(m) - -11.675079058016408)
 
     mol.atom='''O      0.   0.       0.
                 H      0.  -0.757    0.587
@@ -108,5 +108,5 @@ if __name__ == '__main__':
     mf = scf.UHF(mol).run()
     rotg = NSR(mf)
     m = rotg.kernel()
-    print(lib.finger(m) - -66.68587704814556)
+    print(lib.finger(m) - -88.82065596020766)
 

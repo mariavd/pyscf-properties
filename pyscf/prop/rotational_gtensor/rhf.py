@@ -32,6 +32,7 @@ from pyscf.lib import logger
 from pyscf.prop.nmr import rhf as rhf_nmr
 from pyscf.prop.magnetizability import rhf as rhf_mag
 from pyscf.data import nist
+from pyscf.data import elements
 
 
 def dia(magobj, gauge_orig=None):
@@ -39,26 +40,22 @@ def dia(magobj, gauge_orig=None):
     the Lagrangian (corresponding to the zeroth order wavefunction).  Unit
     hbar/mu_N is not included.  This part may be different to the conventional
     dia-magnetic contributions of rotational g-tensors.
+
+    The electronic contribution follows Eq. (35) of JCP 105, 2804 (1996)
+
+        g_el = -4 m_p (xi - xi^dia(R_CM)) I^{-1}
+
+    where xi is the magnetizability, computed with GIAOs (gauge_orig=None)
+    or with a common gauge origin, and xi^dia(R_CM) is the diamagnetic
+    magnetizability with the gauge origin at the centre of mass.  This
+    function returns the xi^dia part; para() returns the xi^para part.
     '''
     mol = magobj.mol
     im, mass_center = inertia_tensor(mol)
-    if gauge_orig is None:
-        # Eq. (35) of JCP, 105, 2804
-        e2 = rhf_mag.dia(magobj, gauge_orig)
-        e2-= rhf_mag.dia(magobj, mass_center)
-        e2 = _safe_solve(im, e2)
-        return -4 * nist.PROTON_MASS_AU * e2
-    else:
-        dm0 = magobj._scf.make_rdm1()
-        with mol.with_common_origin(gauge_orig):
-            int_r = mol.intor('int1e_r', comp=3)
-        cm = mass_center - gauge_orig
-        e2 = numpy.einsum('xpq,qp,y->xy', int_r, dm0, cm)
-
-        e2 = numpy.eye(3) * e2.trace() - e2
-        e2 *= .5
-        e2 = _safe_solve(im, e2)
-        return -2 * nist.PROTON_MASS_AU * e2
+    e2 = rhf_mag.dia(magobj, gauge_orig)
+    e2-= rhf_mag.dia(magobj, mass_center)
+    e2 = _safe_solve(im, e2)
+    return -4 * nist.PROTON_MASS_AU * e2
 
 
 # Note mo10 is the imaginary part of MO^1
@@ -69,46 +66,24 @@ def para(magobj, gauge_orig=None, h1=None, s1=None, with_cphf=None):
     '''
     mol = magobj.mol
     im, mass_center = inertia_tensor(mol)
-
-    if gauge_orig is None:
-        # The first order Hamiltonian for rotation part is the same to the
-        # first order Hamiltonian for magnetic field except a factor of 2. It can
-        # be computed using the magnetizability code.
-        mag_para = rhf_mag.para(magobj, gauge_orig, h1, s1, with_cphf) * 2
-
-    else:
-        mf = magobj._scf
-        mo_energy = mf.mo_energy
-        mo_coeff = mf.mo_coeff
-        mo_occ = mf.mo_occ
-        orbo = mo_coeff[:,mo_occ>0]
-
-        # for magnetic field
-        with mol.with_common_origin(mass_center):
-            h10 = .5 * mol.intor('int1e_cg_irxp', 3)
-            h10 = lib.einsum('xpq,pi,qj->xij', h10, mo_coeff.conj(), orbo)
-
-        # for rotation part
-        with mol.with_common_origin(gauge_orig):
-            h01 = -mol.intor('int1e_cg_irxp', 3)
-            h01 = lib.einsum('xpq,pi,qj->xij', h01, mo_coeff.conj(), orbo)
-
-        s10 = numpy.zeros_like(h10)
-        mo10 = rhf_nmr._solve_mo1_uncoupled(mo_energy, mo_occ, h10, s10)[0]
-
-        mag_para = numpy.einsum('xji,yji->xy', mo10.conj(), h01)
-        mag_para = (mag_para + mag_para.conj()) * 2  # *2 for double occupancy
-
+    # The first order Hamiltonian for rotation part is the same to the
+    # first order Hamiltonian for magnetic field except a factor of 2. It can
+    # be computed using the magnetizability code.
+    mag_para = rhf_mag.para(magobj, gauge_orig, h1, s1, with_cphf)
     mag_para = _safe_solve(im, mag_para)
-    # unit = hbar/mu_N, mu_N is nuclear magneton
-    unit = -2 * nist.PROTON_MASS_AU
-    return mag_para * unit
+    return -4 * nist.PROTON_MASS_AU * mag_para
 
 
 def inertia_tensor(mol):
     '''Inertia tensor, mass center
+
+    Rotational g-tensors and spin-rotation tensors belong to one
+    isotopologue, so the masses of the most abundant isotopes are used (as in
+    Dalton and CFOUR), not the isotope-averaged atomic weights.  Other
+    isotopes can be selected through mol.nucprop, e.g.
+    mol.nucprop = {'C': {'mass': 13.003355}}.
     '''
-    mass = mol.atom_mass_list(isotope_avg=True)
+    mass = mol.atom_mass_list(mass_table=elements.COMMON_ISOTOPE_MASSES)
     coords = mol.atom_coords()
     mass_center = numpy.einsum('i,ij->j', mass, coords) / mass.sum()
     coords = coords - mass_center
@@ -145,10 +120,10 @@ class RotationalGTensor(rhf_mag.Magnetizability):
     def dump_flags(self, verbose=None):
         rhf_mag.Magnetizability.dump_flags(self, verbose)
         if self.gauge_orig is not None:
-            logger.warn(self, 'Rotational g-tensor with '
-                        'perturbation-independent basis is in testing.\n'
-                        'Results do not fully agree with those in '
-                        'JCP, 105, 2804.')
+            logger.info(self, 'Common gauge origin %s. Without GIAOs the '
+                        'result depends on the gauge origin in a finite basis; '
+                        'the centre of mass (Dalton .NOLOND) is the usual choice.',
+                        self.gauge_orig)
         return self
 
     def kernel(self):
@@ -194,11 +169,11 @@ if __name__ == '__main__':
     mf = scf.RHF(mol).run()
     rotg = mf.RotationalGTensor()
     m = rotg.kernel()
-    print(m[0,0] - 0.740149929639848)
+    print(m[0,0] - 0.74027970134806)
 
     rotg.gauge_orig = (0,0,.1)
     m = rotg.kernel()
-    print(m[0,0] - 0.8323151749078354)
+    print(m[0,0] - 0.7596510928144811)
 
     mol.atom = '''C  ,  0.   0.   0.
                   O  ,  0.   0.   1.1283
@@ -208,7 +183,7 @@ if __name__ == '__main__':
     mf = scf.RHF(mol).run()
     rotg = RotationalGTensor(mf)
     m = rotg.kernel()
-    print(m[0,0] - -0.2805925799038227)
+    print(m[0,0] - -0.2807683127589239)
 
     mol.atom='''O      0.   0.       0.
                 H      0.  -0.757    0.587
@@ -218,4 +193,4 @@ if __name__ == '__main__':
     mf = scf.RHF(mol).run()
     rotg = RotationalGTensor(mf)
     m = rotg.kernel()
-    print(lib.finger(m) - 0.09396805421224698)
+    print(lib.finger(m) - 0.0939844805598348)

@@ -49,13 +49,13 @@ if __name__ == '__main__':
     mf = dft.UKS(mol).run(xc='b3lyp')
     rotg = mf.NSR()
     m = rotg.kernel()
-    print(m[1,0,0] - -301.49652448221707)
-    print(lib.finger(m) - 28.57893850199683)
+    print(m[1,0,0] - -303.79713846704783)
+    print(lib.finger(m) - 28.782662009844746)
 
     rotg.gauge_orig = (0,0,.917/lib.param.BOHR)
     m = rotg.kernel()
-    print(m[0,0,0] - 277.173892536396)
-    print(lib.finger(m) - 96.92616726791988)
+    print(m[0,0,0] - 279.2193148326047)
+    print(lib.finger(m) - 97.72189887349703)
 
     mol.atom = '''C  ,  0.   0.   0.
                   O  ,  0.   0.   1.1283
@@ -66,8 +66,8 @@ if __name__ == '__main__':
     mf = dft.UKS(mol).run(xc='bp86')
     rotg = NSR(mf)
     m = rotg.kernel()
-    print(m[0,0,0] - -32.23298865237305)
-    print(lib.finger(m) - -11.278686427378966)
+    print(m[0,0,0] - -31.06017780624382)
+    print(lib.finger(m) - -10.868306986276396)
 
     mol.atom='''O      0.   0.       0.
                 H      0.  -0.757    0.587
@@ -77,5 +77,5 @@ if __name__ == '__main__':
     mf = dft.UKS(mol).run()
     rotg = NSR(mf)
     m = rotg.kernel()
-    print(lib.finger(m) - -66.94250282318671)
+    print(lib.finger(m) - -96.41287136119236)
 

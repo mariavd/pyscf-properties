@@ -114,7 +114,7 @@ def para(magobj, gauge_orig=None, h1=None, s1=None, with_cphf=None):
         s1 = (lib.einsum('xpq,pi,qj->xij', s1, mo_coeff[0].conj(), orboa),
               lib.einsum('xpq,pi,qj->xij', s1, mo_coeff[1].conj(), orbob))
 
-    with_cphf = magobj.cphf
+    if with_cphf is None: with_cphf = magobj.cphf
     mo1, mo_e1 = uhf_nmr.solve_mo1(magobj, mo_energy, mo_coeff, mo_occ,
                                    h1, s1, with_cphf)
     cput1 = logger.timer(magobj, 'solving mo1 eqn', *cput1)

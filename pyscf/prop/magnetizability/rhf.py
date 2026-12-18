@@ -182,7 +182,7 @@ def para(magobj, gauge_orig=None, h1=None, s1=None, with_cphf=None):
                         mo_coeff.conj(), orbo)
     cput1 = log.timer('first order Fock matrix', *cput1)
 
-    with_cphf = magobj.cphf
+    if with_cphf is None: with_cphf = magobj.cphf
     mo1, mo_e1 = rhf_nmr.solve_mo1(magobj, mo_energy, mo_coeff, mo_occ,
                                    h1, s1, with_cphf)
     cput1 = logger.timer(magobj, 'solving mo1 eqn', *cput1)

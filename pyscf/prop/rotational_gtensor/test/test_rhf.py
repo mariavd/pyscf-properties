@@ -25,13 +25,13 @@ class KnowValues(unittest.TestCase):
                             F  ,  0.   0.   0.917
                          ''')
         nuc = rhf.nuc(mol)
-        self.assertAlmostEqual(nuc[0,0], 0.972976229429035, 9)
+        self.assertAlmostEqual(nuc[0,0], 0.9731453421292157, 9)
 
         mol = gto.M(atom='''C  ,  0.   0.   0.
                             O  ,  0.   0.   1.1283
                          ''')
         nuc = rhf.nuc(mol)
-        self.assertAlmostEqual(nuc[0,0], 0.503388273805359, 9)
+        self.assertAlmostEqual(nuc[0,0], 0.5037068660108571, 9)
 
 
 if __name__ == "__main__":
