@@ -72,7 +72,8 @@ def dia(magobj, gauge_orig=None):
     mem_now = lib.current_memory()[0]
     max_memory = max(2000, mf.max_memory*.9-mem_now)
     BLKSIZE = numint.BLKSIZE
-    blksize = min(int(max_memory/12*1e6/8/nao/BLKSIZE)*BLKSIZE, ngrids)
+    blksize = int(max_memory*1e6/(12*nao*8*BLKSIZE))
+    blksize = max(4, min(blksize, ngrids//BLKSIZE+1, 1200)) * BLKSIZE
 
     vmata = numpy.zeros((3,3,nao,nao))
     vmatb = numpy.zeros((3,3,nao,nao))
