@@ -112,11 +112,11 @@ def dia(magobj, gauge_orig=None):
             aow = numpy.einsum('npxi,np->pxi', r_ao, wva)
             vmata += lib.einsum('pxi,pyj->xyij', r_ao[0], aow)
             aow = numpy.einsum('npxi,np->pxi', r_ao, wvb)
-            vmata += lib.einsum('pxi,pyj->xyij', r_ao[0], aow)
+            vmatb += lib.einsum('pxi,pyj->xyij', r_ao[0], aow)
             rho = vxc = vrho = aow = None
 
-        vmata = vmata + vmata.transpose(0,1,3,2)
-        vmatb = vmatb + vmatb.transpose(0,1,3,2)
+        vmata = vmata + vmata.transpose(1,0,3,2)
+        vmatb = vmatb + vmatb.transpose(1,0,3,2)
 
     elif xctype == 'MGGA':
         raise NotImplementedError('meta-GGA')
