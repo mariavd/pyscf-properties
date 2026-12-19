@@ -56,6 +56,28 @@ def mag(mf):
 
 
 class KnownValues(unittest.TestCase):
+    def test_long_range_only_translation(self):
+        # LC-wPBE has no short-range exact exchange. Check both GIAO
+        # Fock derivatives and the second derivatives of the energy.
+        for spin, cls in ((0, nmr.RKS), (1, nmr.UKS)):
+            with self.subTest(spin=spin):
+                a, b = [run_ks(make_mol(t, charge=spin, spin=spin),
+                               'LC_WPBE', unrestricted=bool(spin))
+                        for t in ((0, 0, 0), SHIFT)]
+                self.assertLess(abs(mag(a) - mag(b)).max(), 5e-6)
+                self.assertLess(abs(cls(a).kernel() - cls(b).kernel()).max(), 1e-4)
+
+    def test_empty_beta_channel(self):
+        mol = gto.M(atom='H 0 0 0; H 0 0 .76', basis='6-31g*',
+                    charge=1, spin=1, verbose=0)
+        for mf, cls in ((scf.UHF(mol).run(), nmr.UHF),
+                        (run_ks(mol, 'b3lyp', True), nmr.UKS)):
+            with self.subTest(method=cls):
+                s = cls(mf).kernel()
+                self.assertTrue(numpy.isfinite(s).all())
+                numpy.testing.assert_allclose(s[0], s[1], atol=1e-5)
+                self.assertTrue(numpy.isfinite(mag(mf)).all())
+
     def test_rks_translation(self):
         for xc in ('lda,vwn', 'pbe', 'b3lyp'):
             m0 = mag(run_ks(make_mol(), xc))

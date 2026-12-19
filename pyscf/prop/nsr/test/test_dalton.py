@@ -47,6 +47,19 @@ def tearDownModule():
 
 
 class KnownValues(unittest.TestCase):
+    def test_exact_isotope_mass(self):
+        mol = gto.M(atom='C 0 0 0; O 0 0 1.1283', basis='6-31g', verbose=0)
+        mol.nucprop = {'C': {'mass': 13}}
+        center = inertia_tensor(mol)[1]
+        gyro = rhf._atom_gyro_list(mol)
+        mol.nucprop = {'C': {'mass': 13.003355}}
+        self.assertGreater(abs(inertia_tensor(mol)[1] - center).max(), 1e-6)
+        numpy.testing.assert_array_equal(rhf._atom_gyro_list(mol), gyro)
+        self.assertTrue(numpy.isfinite(rhf.NSR(scf.RHF(mol).run()).kernel()).all())
+        mol.nucprop[1] = {'mass': 99}
+        with self.assertRaises(ValueError):
+            rhf._atom_gyro_list(mol)
+
     def test_rhf_giao_linear(self):
         mf = scf.RHF(hf_mol).run(conv_tol=1e-11)
         m = rhf.NSR(mf).kernel()

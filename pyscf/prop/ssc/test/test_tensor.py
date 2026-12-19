@@ -83,6 +83,21 @@ class KnownValues(unittest.TestCase):
             self.assertLess(abs(dia - dso).max(), 2e-3 * abs(dso).max())
             self.assertLess(abs(dia - dso).max(), 0.1 * asym)
 
+    def test_selected_pairs(self):
+        # The operator and response can have different numbers of nuclei.
+        for method, cls in ((mf, ssc.RHF),
+                            (dft.RKS(mol).set(xc='pbe').run(conv_tol=1e-11), ssc.RKS)):
+            def orbital(pairs):
+                obj = cls(method)
+                obj.nuc_pair = pairs
+                obj.with_fc = obj.with_fcsd = False
+                return obj.kernel()
+
+            for pairs in ([(0, 1), (0, 2)], [(1, 0), (2, 0)]):
+                with self.subTest(method=cls, pairs=pairs):
+                    ref = numpy.concatenate([orbital([pair]) for pair in pairs])
+                    numpy.testing.assert_allclose(orbital(pairs), ref, atol=1e-14, rtol=0)
+
     def test_pair_order(self):
         # every term of the pair (j, i) is the transpose of that of (i, j)
         mol1 = gto.M(atom='O 0 0 0.1; H 0 0.757 0.687; H 0.2 -0.757 0.587',
