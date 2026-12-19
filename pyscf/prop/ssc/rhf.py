@@ -108,7 +108,7 @@ def make_pso(sscobj, mol, mo1, mo_coeff, mo_occ, nuc_pair=None):
     atm2lst = sorted(set([j for i,j in nuc_pair]))
     atm1dic = dict([(ia,k) for k,ia in enumerate(atm1lst)])
     atm2dic = dict([(ia,k) for k,ia in enumerate(atm2lst)])
-    mo1 = mo1.reshape(len(atm1lst),3,nvir,nocc)
+    mo1 = mo1.reshape(len(atm2lst),3,nvir,nocc)
     h1 = make_h1_pso(mol, mo_coeff, mo_occ, atm1lst)
     h1 = numpy.asarray(h1).reshape(len(atm1lst),3,nvir,nocc)
     for i,j in nuc_pair:
@@ -331,13 +331,13 @@ def _atom_gyro_list(mol):
     gyro = []
     for ia in range(mol.natm):
         symb = mol.atom_symbol(ia)
-        if symb in mol.nucprop:
-            prop = mol.nucprop[symb]
-            mass = prop.get('mass', None)
-            gyro.append(get_nuc_g_factor(symb, mass))
-        else:
-            # Get default isotope
-            gyro.append(get_nuc_g_factor(symb))
+        # Follow atom_mass_list precedence. Only the g-factor table uses
+        # mass numbers. Keep exact isotope masses for the inertia tensor.
+        prop = mol.nucprop.get(ia + 1, mol.nucprop.get(
+            symb, mol.nucprop.get(mol.atom_pure_symbol(ia), {})))
+        mass = prop.get('mass')
+        number = None if mass is None else round(float(mass))
+        gyro.append(get_nuc_g_factor(symb, number))
     return numpy.array(gyro)
 
 

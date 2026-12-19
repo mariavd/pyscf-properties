@@ -112,7 +112,8 @@ def dia(magobj, gauge_orig=None):
 
     e2 = e2.ravel()
     # Handle the hybrid functional and the range-separated functional
-    if abs(hyb) > 1e-10:
+    # LC functionals can have long-range exchange even when hyb is zero.
+    if abs(hyb) > 1e-10 or abs(omega) > 1e-10:
         vs = jk.get_jk(mol, [dm0]*3, ['ijkl,ji->s2kl',
                                       'ijkl,jk->s1il',
                                       'ijkl,li->s1kj'],

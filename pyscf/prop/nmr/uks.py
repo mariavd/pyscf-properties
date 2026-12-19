@@ -122,7 +122,8 @@ def get_fock(nmrobj, dm0=None, gauge_orig=None):
                            max_memory=max_memory, verbose=nmrobj.verbose)
 
         intor = mol._add_suffix('int2e_ig1')
-        if abs(hyb) > 1e-10:
+        # LC functionals can have long-range exchange even when hyb is zero.
+        if abs(hyb) > 1e-10 or abs(omega) > 1e-10:
             vj, vk = rhf_nmr.get_jk(mol, dm0)
             h1 += vj[0] + vj[1] - hyb * vk
             if abs(omega) > 1e-10:

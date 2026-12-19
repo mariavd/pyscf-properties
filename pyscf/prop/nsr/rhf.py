@@ -50,7 +50,8 @@ def _rotation_solve(im, x):
     index j for the nuclear magnetic moment.  The NSR tensor
     M[n,j,k] = sum_i x[n,i,j] I^{-1}[i,k] is returned with the first index
     for the nuclear spin and the second for the rotational angular momentum,
-    the convention of H_SR = sum_K I_K . M_K . J (as in Dalton).
+    in the same index order as the Dalton output. The tensor values use
+    the convention H_SR = -sum_K I_K . M_K . J, as in GIMIC.
     '''
     return _safe_solve(im, numpy.asarray(x).transpose(0,2,1))
 
@@ -66,9 +67,9 @@ def dia(nsrobj, gauge_orig=None, shielding_nuc=None, dm0=None):
     (gauge_orig=None) or with a common gauge origin, and sigma_K^dia(R_K) is
     the diamagnetic shielding with the gauge origin at nucleus K.  This
     function returns the sigma_K^dia(gauge_orig) - sigma_K^dia(R_K) part;
-    para() returns the paramagnetic shielding part.  Without GIAOs, the
-    result matches Dalton's .NOLOND spin-rotation constants when the gauge
-    origin is the centre of mass.
+    para() returns the paramagnetic shielding part.  For comparison with Dalton .NOLOND, use the centre of
+    mass as the common origin. Only the diagonal agrees in the water
+    regression case. The off-diagonal discrepancy remains unresolved.
     '''
     if shielding_nuc is None: shielding_nuc = nsrobj.shielding_nuc
     if dm0 is None: dm0 = nsrobj._scf.make_rdm1()
