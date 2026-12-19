@@ -44,12 +44,20 @@ NUMINT_GRIDS = 30
 
 
 def make_dso(sscobj, mol, dm0, nuc_pair=None):
-    '''orbital diamagnetic term'''
+    '''orbital diamagnetic term
+
+    For the pair (i, j) the first index of the tensor belongs to the moment
+    of nucleus i and the second to that of nucleus j, as in make_pso and
+    make_fcsd:
+
+    K_xy = alpha^4 int rho [(r_i . r_j) delta_xy - r_j,x r_i,y] / (r_i^3 r_j^3)
+    '''
     if nuc_pair is None: nuc_pair = sscobj.nuc_pair
     ssc_dia = []
     for ia, ja in nuc_pair:
         h11 = dso_integral(mol, mol.atom_coord(ia), mol.atom_coord(ja))
-        a11 = -numpy.einsum('xyij,ji->xy', h11, dm0)
+        # h11[x,y] carries r_i,x r_j,y; the coupling needs r_j,x r_i,y
+        a11 = -numpy.einsum('xyij,ji->yx', h11, dm0)
         a11 = a11 - a11.trace() * numpy.eye(3)
         ssc_dia.append(a11)
 
