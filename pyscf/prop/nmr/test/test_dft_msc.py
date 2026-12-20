@@ -14,12 +14,12 @@
 # limitations under the License.
 
 import unittest
+from unittest import mock
 import numpy
 from pyscf import gto
 from pyscf import dft
 from pyscf.prop import nmr
 from pyscf.data import nist
-nist.ALPHA = 1./137.03599967994
 
 mol = gto.Mole()
 mol.verbose = 5
@@ -37,6 +37,12 @@ def finger(mat):
     return numpy.dot(w, mat.ravel())
 
 class KnowValues(unittest.TestCase):
+    def setUp(self):
+        # Keep the historical ppm conversion local to these fingerprints.
+        alpha = mock.patch.object(nist, 'ALPHA', 1./137.03599967994)
+        alpha.start()
+        self.addCleanup(alpha.stop)
+
     def test_nr_lda_common_gauge(self):
         mf = dft.RKS(mol)
         mf.conv_tol_grad = 1e-6
