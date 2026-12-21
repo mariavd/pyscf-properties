@@ -59,6 +59,19 @@ def _check_method(mf):
         raise NotImplementedError('DHF shielding requires full (SS|SS) integrals')
 
 
+def _check_scf_tolerance(nmrobj, mf):
+    # Shieldings are linear in the orbital error. With PySCF's default DHF
+    # thresholds (conv_tol=1e-9, gradient ~3e-5) tensor elements of bent
+    # molecules moved by up to ~2 ppm against conv_tol_grad=1e-7.
+    grad = mf.conv_tol_grad
+    if grad is None:
+        grad = numpy.sqrt(mf.conv_tol)
+    if grad > 1e-6:
+        logger.warn(nmrobj, 'DHF reference converged only to gradient %.1e. '
+                    'Use conv_tol=1e-12, conv_tol_grad=1e-7 or tighter for '
+                    'shieldings converged to ~0.01 ppm.', grad)
+
+
 def _spinor_masks(mol, mo_coeff, mo_occ, mo_energy):
     """Separate the AO large/small split from the MO energy partition."""
     if mo_coeff is None or mo_occ is None:
@@ -451,6 +464,7 @@ class NMR(rhf_nmr.NMR):
         if not mf.converged or mf.mo_energy is None:
             raise RuntimeError('DHF shielding requires a converged SCF reference')
         _spinor_masks(self.mol, mf.mo_coeff, mf.mo_occ, mf.mo_energy)
+        _check_scf_tolerance(self, mf)
         cput0 = (logger.process_clock(), logger.perf_counter())
         self.dump_flags()
         if self.verbose >= logger.WARN:
