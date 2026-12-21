@@ -226,6 +226,37 @@ class TestDHFResponse(unittest.TestCase):
         for delta in shifts[1:]:
             np.testing.assert_allclose(delta, shifts[0], rtol=.005, atol=2e-4)
 
+    @unittest.skipUnless(os.environ.get('PYSCF_SLOW_TESTS'), 'slow; set PYSCF_SLOW_TESTS=1')
+    def test_hof_against_respect(self):
+        # External reference: ReSpect 5.2.0-beta.13, mDHF, RMB with London
+        # orbitals, uncontracted cc-pVDZ, point nuclei, all (SS|SS) integrals
+        # (E = -174.895136794624 hartree; 21 December 2026). ReSpect prints
+        # Sigma(mu,B): rows are the nuclear moment, columns the field; PySCF
+        # returns the field index first. ReSpect uses 1/alpha =
+        # 137.035999074. The two programs agree within 0.004 ppm in every
+        # element of this bent molecule, whose tensors are not symmetric.
+        respect = np.array([
+            [[339.3828721407, -73.7860296736, 0.],
+             [-86.6097827412, -547.7513580952, 0.],
+             [0., 0., 74.0039493863]],      # O
+            [[488.7332793501, 2.6554024742, 0.],
+             [30.0137094788, 299.6248489635, 0.],
+             [0., 0., -64.3533163306]],     # F
+            [[27.6004095105, -3.1337024398, 0.],
+             [-7.4366761580, 13.0823257538, 0.],
+             [0., 0., 27.2584114515]]])     # H
+        mol = gto.M(atom='O 0 0 0; F 1.435 0 0; H -0.126088 0.957736 0',
+                    basis='unc-cc-pvdz', verbose=0)
+        with lib.temporary_env(scf.hf, overlap_zero_eigenvalue_threshold=1e-12):
+            mf = converge(scf.dhf.DHF(mol))
+            self.assertEqual(mf.mo_coeff.shape[1], 2*mol.nao_2c())
+            self.assertAlmostEqual(mf.e_tot, -174.895136794624, 7)
+            obj = mf.NMR()
+            obj.conv_tol = 1e-10
+            sigma = obj.kernel()
+        np.testing.assert_allclose(sigma.transpose(0, 2, 1), respect,
+                                   atol=1e-2, rtol=0)
+
 
 if __name__ == '__main__':
     unittest.main()
