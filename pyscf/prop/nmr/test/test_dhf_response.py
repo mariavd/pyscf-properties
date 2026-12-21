@@ -1,4 +1,5 @@
 """Four-component shielding checks independent of fingerprint regressions."""
+import os
 import unittest
 from unittest import mock
 
@@ -143,7 +144,10 @@ class TestDHFResponse(unittest.TestCase):
         n = mol.nao_2c()
 
         def moment(field):
-            pert = scf.DHF(mol)
+            # A magnetic field breaks time-reversal symmetry. Use the
+            # Kramers-unrestricted solver explicitly: scf.DHF returns the
+            # Kramers-restricted RDHF for closed shells in newer PySCF.
+            pert = scf.dhf.DHF(mol)
             pert.get_hcore = lambda *args: h0 + field * hx
             pert.conv_tol = 1e-13
             pert.conv_tol_grad = 1e-9
@@ -161,6 +165,10 @@ class TestDHFResponse(unittest.TestCase):
         ref = converge(scf.RHF(hf_molecule()))
         nr = nmr.RHF(ref).kernel().trace(axis1=1, axis2=2)/3
         shifts = []
+        # PySCF >= 2.13 removes overlap eigenvalues below 1e-6. The SS block
+        # scales as 1/c**2, so scaling c would drop small-component functions
+        # and give wrong DHF occupations. Keep the full RKB space here until
+        # that is fixed in PySCF core.
         for k in (1, 2, 4):
             with lib.temporary_env(scf.hf, overlap_zero_eigenvalue_threshold=1e-12), \
                  lib.temporary_env(lib.param, LIGHT_SPEED=k/nist.ALPHA):
@@ -171,6 +179,29 @@ class TestDHFResponse(unittest.TestCase):
         self.assertGreater(abs(shifts[0][1]), .1)
         for delta in shifts[1:]:
             np.testing.assert_allclose(delta, shifts[0], rtol=.02, atol=1e-3)
+
+    @unittest.skipUnless(os.environ.get('PYSCF_SLOW_TESTS'), 'slow; set PYSCF_SLOW_TESTS=1')
+    def test_nonrelativistic_limit_ccpvdz(self):
+        # Same check in a polarised basis, RMB with London orbitals. The
+        # values reproduce k**2 (sigma - sigma_RHF) = 2.0279, 2.0330, 2.0343
+        # ppm for F at k = 1, 2, 4.
+        mol = gto.M(atom='H 0 0 .917; F 0 0 0', basis='cc-pvdz', verbose=0)
+        ref = converge(scf.RHF(mol))
+        obj = nmr.RHF(ref)
+        obj.conv_tol = 1e-10
+        nr = obj.kernel().trace(axis1=1, axis2=2)/3
+        shifts = []
+        for k in (1, 2, 4):
+            with lib.temporary_env(scf.hf, overlap_zero_eigenvalue_threshold=1e-12), \
+                 lib.temporary_env(lib.param, LIGHT_SPEED=k/nist.ALPHA):
+                mf = converge(scf.dhf.DHF(mol))
+                self.assertEqual(mf.mo_coeff.shape[1], 2*mol.nao_2c())
+                obj = mf.NMR()
+                obj.conv_tol = 1e-10
+                shifts.append((obj.kernel().trace(axis1=1, axis2=2)/3 - nr)*k**2)
+        np.testing.assert_allclose(shifts[0], [.13407, 2.02788], atol=2e-4)
+        for delta in shifts[1:]:
+            np.testing.assert_allclose(delta, shifts[0], rtol=.005, atol=2e-4)
 
 
 if __name__ == '__main__':
