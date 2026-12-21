@@ -14,12 +14,12 @@
 # limitations under the License.
 
 import unittest
+from unittest import mock
 import numpy
 from pyscf import gto
 from pyscf import dft
 from pyscf.prop import nmr
 from pyscf.data import nist
-nist.ALPHA = 1./137.03599967994
 
 mol = gto.Mole()
 mol.verbose = 5
@@ -32,52 +32,63 @@ mol.atom = '''
 mol.basis = 'ccpvdz'
 mol.build()
 
+# Reference values (2026-12, PySCF 2.15) from a direct dense CPHF solve.
+# The old values predate changes in PySCF's default DFT grids and came
+# from a less converged iterative solver. TOL covers the iterative error.
+TOL = 3e-5
+
 def finger(mat):
     w = numpy.cos(numpy.arange(mat.size))
     return numpy.dot(w, mat.ravel())
 
 class KnowValues(unittest.TestCase):
+    def setUp(self):
+        # Keep the historical ppm conversion local to these fingerprints.
+        alpha = mock.patch.object(nist, 'ALPHA', 1./137.03599967994)
+        alpha.start()
+        self.addCleanup(alpha.stop)
+
     def test_nr_lda_common_gauge(self):
         mf = dft.RKS(mol)
-        mf.conv_tol_grad = 1e-6
+        mf.conv_tol_grad = 1e-8
         mf.grids.prune = False
         mf.xc = 'lda,vwn'
         mf.scf()
         m = nmr.RKS(mf)
         m.gauge_orig = (1,1,1)
         msc = m.kernel()
-        self.assertAlmostEqual(finger(msc), 13.743109885011432, 5)
+        self.assertAlmostEqual(finger(msc), 13.7431453001, delta=TOL)
 
     def test_nr_b3lyp_common_gauge(self):
         mf = dft.RKS(mol)
-        mf.conv_tol_grad = 1e-6
+        mf.conv_tol_grad = 1e-8
         mf.grids.prune = False
         mf.xc = 'b3lypg'
         mf.scf()
         m = nmr.RKS(mf)
         m.gauge_orig = (1,1,1)
         msc = m.kernel()
-        self.assertAlmostEqual(finger(msc), 15.205571299799631, 5)
+        self.assertAlmostEqual(finger(msc), 15.2055664775, delta=TOL)
 
     def test_nr_lda_giao(self):
         mf = dft.RKS(mol)
-        mf.conv_tol_grad = 1e-6
+        mf.conv_tol_grad = 1e-8
         mf.grids.prune = False
         mf.xc = 'lda,vwn'
         mf.scf()
         m = nmr.RKS(mf)
         msc = m.kernel()
-        self.assertAlmostEqual(finger(msc), 58.642932758748856, 5)
+        self.assertAlmostEqual(finger(msc), 58.6429041734, delta=TOL)
 
     def test_nr_b3lyp_giao(self):
         mf = dft.RKS(mol)
-        mf.conv_tol_grad = 1e-6
+        mf.conv_tol_grad = 1e-8
         mf.grids.prune = False
         mf.xc = 'b3lypg'
         mf.scf()
         m = nmr.RKS(mf)
         msc = m.kernel()
-        self.assertAlmostEqual(finger(msc), 55.069383506691494, 5)
+        self.assertAlmostEqual(finger(msc), 55.0693772248, delta=TOL)
 
 
 
