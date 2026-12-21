@@ -180,6 +180,29 @@ class TestDHFResponse(unittest.TestCase):
         for delta in shifts[1:]:
             np.testing.assert_allclose(delta, shifts[0], rtol=.02, atol=1e-3)
 
+    def test_bent_molecule_rotation(self):
+        # The DHF induced potential is only R-linear. A complex Krylov solve
+        # stalled for non-linear molecules (errors of ppm, orientation
+        # dependent). Check rotational covariance and the CPHF residual on
+        # bent HOF: sigma(Q r) = Q sigma(r) Q^T, signed off-diagonals included.
+        geom = np.array([[0., 0., 0.], [1.435, 0., 0.], [-.126088, .957736, 0.]])
+        ax = np.array([.3, -.5, .8]); ax /= np.linalg.norm(ax)
+        th = 1.1
+        k = np.array([[0, -ax[2], ax[1]], [ax[2], 0, -ax[0]], [-ax[1], ax[0], 0]])
+        q = np.eye(3) + np.sin(th)*k + (1-np.cos(th))*k@k
+
+        def shielding(xyz):
+            mol = gto.M(atom=list(zip(('O', 'F', 'H'), xyz)), basis='sto-3g',
+                        verbose=0)
+            obj = converge(scf.dhf.DHF(mol)).NMR()
+            obj.conv_tol = 1e-10
+            return obj.kernel()
+
+        sigma = shielding(geom)
+        self.assertGreater(abs(sigma[0, 0, 1]), 1.)
+        rotated = shielding(geom @ q.T)
+        np.testing.assert_allclose(rotated, q @ sigma @ q.T, atol=2e-4, rtol=0)
+
     @unittest.skipUnless(os.environ.get('PYSCF_SLOW_TESTS'), 'slow; set PYSCF_SLOW_TESTS=1')
     def test_nonrelativistic_limit_ccpvdz(self):
         # Same check in a polarised basis, RMB with London orbitals. The

@@ -311,6 +311,89 @@ def gen_vind(mf, mo_coeff, mo_occ):
     return vind
 
 #TODO: merge to hessian.rhf.solve_mo1 function
+def _solve_withs1_real(fvind, mo_energy, mo_occ, h1, s1, max_cycle=50,
+                       tol=1e-9, verbose=logger.WARN):
+    """First-order DHF orbitals for a field-dependent basis.
+
+    Same equations as pyscf.scf.cphf.solve_withs1, but the induced potential
+    of DHF is only R-linear: the first-order density contains
+    C^1 C^0+ + C^0 C^1+, so fvind(1j*x) != 1j*fvind(x). A complex Krylov
+    solver then stalls (residual ~1e-2 for non-linear molecules). The real
+    and imaginary parts of the vir-occ block are therefore solved as
+    independent real unknowns, with restarted GMRES.
+    """
+    log = logger.new_logger(verbose=verbose)
+    occidx = mo_occ > 0
+    viridx = ~occidx
+    e_i = mo_energy[occidx]
+    e_a = mo_energy[viridx]
+    e_ai = 1 / (e_a[:,None] - e_i)
+    nocc = e_i.size
+    nmo = mo_energy.size
+    nvir = nmo - nocc
+    nset = h1.shape[0]
+    s1 = s1.reshape(nset, nmo, nocc)
+    hs = h1.reshape(nset, nmo, nocc) - s1 * e_i
+
+    base = numpy.empty((nset, nmo, nocc), dtype=numpy.result_type(hs, 1j))
+    base[:,viridx] = -hs[:,viridx] * e_ai
+    base[:,occidx] = -.5 * s1[:,occidx]
+    occ_part = base.copy()
+    occ_part[:,viridx] = 0
+    # The fixed occupied block enters the vir-occ equations through fvind.
+    rhs = base[:,viridx] - fvind(occ_part).reshape(nset,nmo,nocc)[:,viridx] * e_ai
+
+    def unpack(x):
+        x = x.reshape(-1, 2, nvir, nocc)
+        mo1 = numpy.zeros((x.shape[0], nmo, nocc), dtype=base.dtype)
+        mo1[:,viridx] = x[:,0] + 1j * x[:,1]
+        return mo1
+
+    def pack(v):
+        v = v.reshape(-1, nvir, nocc)
+        return numpy.stack((v.real, v.imag), axis=1).reshape(v.shape[0], -1)
+
+    def vind_vo(x):
+        v = fvind(unpack(x)).reshape(-1, nmo, nocc)[:,viridx] * e_ai
+        return pack(v)
+
+    b = pack(rhs)
+    # pyscf.lib.krylov can report subspace convergence while the true
+    # residual of this non-symmetric system stays at 1e-5..1e-2. Use
+    # restarted GMRES and check the true residual.
+    from scipy.sparse.linalg import LinearOperator, gmres
+    n = b.shape[1]
+    op = LinearOperator((n, n), dtype=float,
+                        matvec=lambda v: v + vind_vo(v[None])[0])
+    restart = min(n, 100)
+    x = numpy.empty_like(b)
+    for k in range(b.shape[0]):
+        bnorm = numpy.linalg.norm(b[k])
+        if bnorm == 0:
+            x[k] = 0
+            continue
+        try:
+            x[k], info = gmres(op, b[k], rtol=tol, atol=0, restart=restart,
+                               maxiter=max(max_cycle, 1))
+        except TypeError:  # SciPy < 1.12
+            x[k], info = gmres(op, b[k], tol=tol, atol=0, restart=restart,
+                               maxiter=max(max_cycle, 1))
+        resid = numpy.linalg.norm(op.matvec(x[k]) - b[k]) / bnorm
+        log.debug('DHF CPHF field %d: GMRES info %d, relative residual %g',
+                  k, info, resid)
+        if resid > max(tol, 1e-12) * 10:
+            log.warn('DHF CPHF equations not converged for field component '
+                     '%d: relative residual %g. Increase max_cycle_cphf.',
+                     k, resid)
+
+    mo1 = unpack(x)
+    mo1[:,occidx] = base[:,occidx]
+    hs = hs + fvind(mo1).reshape(nset, nmo, nocc)
+    mo1[:,viridx] = hs[:,viridx] / (e_i - e_a[:,None])
+    mo_e1 = hs[:,occidx,:] + mo1[:,occidx] * (e_i[:,None] - e_i)
+    return mo1, mo_e1
+
+
 @lib.with_doc(rhf_nmr.solve_mo1.__doc__)
 def solve_mo1(nmrobj, mo_energy=None, mo_coeff=None, mo_occ=None,
               h1=None, s1=None, with_cphf=None):
@@ -325,10 +408,27 @@ def solve_mo1(nmrobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     if mo_occ is None: mo_occ = mf.mo_occ
     _spinor_masks(mf.mol, mo_coeff, mo_occ, mo_energy)
     if with_cphf is None: with_cphf = nmrobj.cphf
-    if with_cphf and not callable(with_cphf):
-        with_cphf = gen_vind(mf, mo_coeff, mo_occ)
-    return rhf_nmr.solve_mo1(nmrobj, mo_energy, mo_coeff, mo_occ,
-                             h1, s1, with_cphf)
+    if not with_cphf:
+        return rhf_nmr.solve_mo1(nmrobj, mo_energy, mo_coeff, mo_occ,
+                                 h1, s1, False)
+
+    cput1 = (logger.process_clock(), logger.perf_counter())
+    log = logger.Logger(nmrobj.stdout, nmrobj.verbose)
+    orbo = mo_coeff[:,mo_occ>0]
+    if h1 is None:
+        dm0 = mf.make_rdm1(mo_coeff, mo_occ)
+        h1 = lib.einsum('xpq,pi,qj->xij', nmrobj.get_fock(dm0),
+                        mo_coeff.conj(), orbo)
+        cput1 = log.timer('first order Fock matrix', *cput1)
+    if s1 is None:
+        s1 = lib.einsum('xpq,pi,qj->xij', nmrobj.get_ovlp(nmrobj.mol),
+                        mo_coeff.conj(), orbo)
+    vind = with_cphf if callable(with_cphf) else gen_vind(mf, mo_coeff, mo_occ)
+    mo10, mo_e10 = _solve_withs1_real(vind, mo_energy, mo_occ, h1, s1,
+                                      nmrobj.max_cycle_cphf, nmrobj.conv_tol,
+                                      verbose=log)
+    log.timer('solving mo1 eqn', *cput1)
+    return mo10, mo_e10
 
 
 class NMR(rhf_nmr.NMR):
