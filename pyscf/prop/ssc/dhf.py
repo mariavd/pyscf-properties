@@ -150,7 +150,8 @@ def make_para(sscobj, mol, mo1, mo_coeff, mo_occ, nuc_pair=None):
     atm2lst = sorted(set([j for i,j in nuc_pair]))
     atm1dic = dict([(ia,k) for k,ia in enumerate(atm1lst)])
     atm2dic = dict([(ia,k) for k,ia in enumerate(atm2lst)])
-    mo1 = mo1.reshape(len(atm1lst),3,nvir,nocc)
+    # mo1 is the response to the nuclei of atm2lst (see solve_mo1)
+    mo1 = mo1.reshape(len(atm2lst),3,nvir,nocc)
     h1 = make_h1(mol, mo_coeff, mo_occ, atm1lst)
     h1 = numpy.asarray(h1).reshape(len(atm1lst),3,nvir,nocc)
 
@@ -192,8 +193,8 @@ def solve_mo1(sscobj, mo_energy=None, mo_coeff=None, mo_occ=None,
         mo_coeff = mo_coeff[:,nmo//2:]
         mo_occ = mo_occ[nmo//2:]
 
+    atmlst = sorted(set([j for i,j in sscobj.nuc_pair]))
     if h1 is None:
-        atmlst = sorted(set([j for i,j in sscobj.nuc_pair]))
         h1 = numpy.asarray(make_h1(mol, mo_coeff, mo_occ, atmlst))
 
     if with_cphf:
@@ -201,9 +202,9 @@ def solve_mo1(sscobj, mo_energy=None, mo_coeff=None, mo_occ=None,
             vind = with_cphf
         else:
             vind = gen_vind(sscobj._scf, mo_coeff, mo_occ)
-        mo1, mo_e1 = cphf.solve(vind, mo_energy, mo_occ, h1, None,
-                                sscobj.max_cycle_cphf, sscobj.conv_tol,
-                                verbose=log)
+        mo1, mo_e1 = _solve_real(vind, mo_energy, mo_occ, h1,
+                                 sscobj.max_cycle_cphf, sscobj.conv_tol,
+                                 verbose=log)
     else:
         e_ai = lib.direct_sum('i-a->ai', mo_energy[mo_occ>0], mo_energy[mo_occ==0])
         mo1 = h1 / e_ai
@@ -224,10 +225,42 @@ def solve_mo1(sscobj, mo_energy=None, mo_coeff=None, mo_occ=None,
             a01int = mol.intor('int1e_sa01sp_spinor', 3)
             for k in range(3):
                 s1 = orbvS_T.dot(a01int[k].conj().T).dot(orbo[n2c:])
-                mo1[ia*3+k] -= s1 * (.25/c**2)
+                mo1[atmlst.index(ia)*3+k] -= s1 * (.25/c**2)
 
     logger.timer(sscobj, 'solving mo1 eqn', *cput1)
     return mo1, mo_e1
+
+def _solve_real(fvind, mo_energy, mo_occ, h1, max_cycle=50, tol=1e-9,
+                verbose=logger.WARN):
+    '''First-order DHF orbitals (vir-occ block) for the nuclear magnetic
+    moments: (e_a - e_i) x + fvind(x) = -h1.
+
+    The induced potential of DHF is only R-linear (the first-order density
+    is C^1 C^0+ + C^0 C^1+), so a complex Krylov solver stalls for
+    non-linear molecules (relative residual ~5e-3 for HOF). The equations
+    are solved for the real and imaginary parts with restarted GMRES, as in
+    pyscf.prop.nmr.dhf._solve_withs1_real.
+    '''
+    from pyscf.prop.nmr.dhf import _solve_withs1_real
+    occidx = mo_occ > 0
+    nmo = mo_occ.size
+    nocc = numpy.count_nonzero(occidx)
+    nvir = nmo - nocc
+    h1 = numpy.asarray(h1).reshape(-1, nvir, nocc)
+    h1full = numpy.zeros((h1.shape[0], nmo, nocc), dtype=numpy.complex128)
+    h1full[:,~occidx] = h1
+    def fvind_full(mo1):
+        return fvind(mo1.reshape(-1, nmo, nocc)[:,~occidx])
+    def fvind_pad(mo1):
+        v = fvind_full(mo1).reshape(-1, nvir, nocc)
+        out = numpy.zeros((v.shape[0], nmo, nocc), dtype=v.dtype)
+        out[:,~occidx] = v
+        return out.ravel()
+    mo1, mo_e1 = _solve_withs1_real(fvind_pad, mo_energy, mo_occ, h1full,
+                                    numpy.zeros_like(h1full), max_cycle,
+                                    tol, verbose)
+    return mo1[:,~occidx], mo_e1
+
 
 def gen_vind(mf, mo_coeff, mo_occ):
     mol = mf.mol
