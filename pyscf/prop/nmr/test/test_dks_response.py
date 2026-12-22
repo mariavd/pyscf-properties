@@ -1,8 +1,12 @@
-"""Four-component Dirac-Kohn-Sham shieldings, stage 1.
+"""Four-component Dirac-Kohn-Sham shieldings for closed shells.
 
-Closed shells, LDA/GGA/global hybrids, restricted kinetic balance and a
-common gauge origin: the basis does not depend on the field, so only the
-exchange-correlation kernel is new relative to DHF.
+TestDKSResponse: restricted kinetic balance and a common gauge origin.
+The basis does not depend on the field, so only the exchange-correlation
+kernel is new relative to DHF.
+
+TestDKSFieldDependentBasis: London orbitals and restricted magnetic
+balance, which add exchange-correlation terms to the first-order Fock
+matrix.
 """
 import unittest
 
@@ -10,7 +14,7 @@ import numpy as np
 from pyscf import dft, gto, lib, scf
 from pyscf.data import nist
 from pyscf.prop import nmr
-from pyscf.prop.nmr import dks
+from pyscf.prop.nmr import dhf, dks
 
 try:
     import mcfun
@@ -100,14 +104,7 @@ class TestDKSResponse(unittest.TestCase):
             nmr.DHF(self.lda).kernel()
         with self.assertRaisesRegex(TypeError, 'Dirac-Kohn-Sham'):
             nmr.DKS(scf.dhf.DHF(mol)).kernel()
-        obj = nmr.DKS(self.lda)
-        self.assertEqual(obj.mb, 'RMB')
-        for mb, orig, msg in (('RMB', None, 'London'), ('RKB', None, 'London'),
-                              ('RMB', (0., 0., 0.), 'magnetic balance')):
-            obj.mb, obj.gauge_orig = mb, orig
-            with self.subTest(mb=mb, orig=orig):
-                with self.assertRaisesRegex(NotImplementedError, msg):
-                    obj.kernel()
+        self.assertEqual(nmr.DKS(self.lda).mb, 'RMB')
         for xc, msg in (('tpss', 'meta-GGA'), ('camb3lyp', 'range-separated'),
                         ('wb97x_v', 'range-separated|nonlocal')):
             mf = dft.dks.UDKS(mol)
@@ -201,6 +198,154 @@ class TestDKSResponse(unittest.TestCase):
     @unittest.skipIf(mcfun is None, 'mcfun library not found')
     def test_finite_field_pbe(self):
         self._finite_field(converge(dft.dks.UDKS(water()), 'pbe,pbe'), 'mcol')
+
+
+SCHEMES = (('RKB', None), ('RMB', None), ('RMB', (.1, -.2, .3)))
+
+
+class TestDKSFieldDependentBasis(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.shift = np.array([.3, -.2, .1])
+        cls.lda = converge(dft.dks.UDKS(water(WATER + cls.shift)), 'lda,vwn', 3)
+
+    def test_basis_derivative_gradients(self):
+        mf = self.lda
+        mol, ni = mf.mol, mf._numint
+        xyz = np.random.default_rng(0).normal(size=(20, 3))
+
+        def values(x, mb, orig):
+            return dks.field_derivative_ao(
+                mol, ni.eval_ao(mol, x, deriv=0, with_s=True), x, mb, orig)
+        for mb, orig in SCHEMES:
+            with self.subTest(mb=mb, orig=orig):
+                a1 = dks.field_derivative_ao(
+                    mol, ni.eval_ao(mol, xyz, deriv=1, with_s=True), xyz, mb, orig)
+                np.testing.assert_allclose(a1[:,:,0], values(xyz, mb, orig), atol=1e-13)
+                for p in range(3):
+                    d = np.zeros(3)
+                    d[p] = 1e-4
+                    fd = (values(xyz+d, mb, orig) - values(xyz-d, mb, orig)) / 2e-4
+                    np.testing.assert_allclose(a1[:,:,1+p], fd, atol=1e-6)
+
+    def test_overlap_limit(self):
+        # With v_xc = 1 and no kernel the potential term is the analytic
+        # first-order overlap matrix. The charge density created by the
+        # basis derivatives vanishes; the spin density does not.
+        mf = self.lda
+        mol = mf.mol
+        ngrids = mf.grids.weights.size
+        for xctype, nvar in (('LDA', 1), ('GGA', 4)):
+            vxc = np.zeros((nvar, ngrids))
+            vxc[0] = 1
+            kern = np.zeros((nvar, nvar, ngrids))
+            for mb, orig in SCHEMES:
+                with self.subTest(xctype=xctype, mb=mb, orig=orig):
+                    vmat, den = dks.explicit_xc_matrices(
+                        mf._numint, mol, mf.grids, xctype, vxc, kern,
+                        mf.make_rdm1(), mb, orig, return_density=True)
+                    np.testing.assert_allclose(vmat, dhf.make_s10(mol, orig, mb),
+                                               atol=1e-6, rtol=0)
+                    self.assertLess(max(abs(n).max() for _, n, m in den), 1e-10)
+                    self.assertGreater(max(abs(m).max() for _, n, m in den), 1e-5)
+
+    def test_explicit_terms_finite_difference(self):
+        # Build the non-collinear LDA potential matrix from basis functions
+        # Phi + B Phi^(b) and the unperturbed density matrix, and
+        # differentiate numerically with respect to B.
+        mf = self.lda
+        mol, ni, grids = mf.mol, mf._numint, mf.grids
+        dm0 = mf.make_rdm1()
+        n2c = mol.nao_2c()
+        c1 = .5 / lib.param.LIGHT_SPEED
+        vxc, kern = dks.closed_shell_kernel(ni, mol, grids, mf.xc, dm0,
+                                            with_vxc=True)
+        args = (None, (0, mol.nbas), mol.ao_loc_2c())
+
+        def potential(mb, orig, b, field, sgn):
+            ll = np.zeros((n2c, n2c), complex)
+            ss = np.zeros_like(ll)
+            for ao, mask, weight, coords \
+                    in ni.block_loop(mol, grids, 2*n2c, 0, 2000, with_s=True):
+                ao = ao + field * dks.field_derivative_ao(mol, ao, coords, mb, orig)[b]
+                rl = dks._pair_rho(ao[:2], ao[:2], dm0[:n2c,:n2c])[:,0].real
+                rs = dks._pair_rho(ao[2:], ao[2:], dm0[n2c:,n2c:])[:,0].real * c1**2
+                n = rl[0] + rs[0]
+                m = rl[1:4] + sgn * rs[1:4]
+                s = np.linalg.norm(m, axis=0)
+                v = ni.libxc.eval_xc(mf.xc, np.array([(n+s)/2, (n-s)/2]),
+                                     spin=1, deriv=1)[1][0]
+                w = np.zeros((4, 1, weight.size))
+                w[0,0] = (v[:,0] + v[:,1]) / 2 * weight
+                ok = s > 1e-30
+                w[1:4,0,ok] = ((v[:,0] - v[:,1]) / 2 * weight)[ok] * m[:,ok] / s[ok]
+                ll += dks._pair_mat(mol, ao[:2], ao[:2], w, *args)
+                w[1:4] *= sgn
+                ss += dks._pair_mat(mol, ao[2:], ao[2:], w, *args)
+            return ll, ss * c1**2
+
+        h = 1e-4
+        for mb, orig in SCHEMES:
+            for spin_density, sgn in (('betasigma', -1), ('sigma', 1)):
+                ref = dks.explicit_xc_matrices(ni, mol, grids, 'LDA', vxc, kern, dm0,
+                                               mb, orig, spin_density)
+                nokern = dks.explicit_xc_matrices(ni, mol, grids, 'LDA', vxc, 0*kern,
+                                                  dm0, mb, orig, spin_density)
+                with self.subTest(mb=mb, orig=orig, spin_density=spin_density):
+                    # the kernel term is about 1e-5; the truncation error 2e-10
+                    self.assertGreater(abs(ref - nokern).max(), 5e-6)
+                    for b in range(3):
+                        p = potential(mb, orig, b, h, sgn)
+                        m = potential(mb, orig, b, -h, sgn)
+                        np.testing.assert_allclose((p[0]-m[0])/(2*h), ref[b,:n2c,:n2c],
+                                                   atol=1e-9, rtol=0)
+                        np.testing.assert_allclose((p[1]-m[1])/(2*h), ref[b,n2c:,n2c:],
+                                                   atol=1e-9, rtol=0)
+
+    def test_exact_exchange_limit(self):
+        mol = self.lda.mol
+        ref = converge(scf.dhf.DHF(mol)).NMR()
+        mf = converge(dft.dks.UDKS(mol), 'hf')
+        obj = nmr.DKS(mf)
+        ref.conv_tol = obj.conv_tol = 1e-10
+        for ref.mb, ref.gauge_orig in SCHEMES[:2]:
+            obj.mb, obj.gauge_orig = ref.mb, ref.gauge_orig
+            with self.subTest(mb=ref.mb):
+                np.testing.assert_allclose(obj.kernel(), ref.kernel(), atol=2e-5, rtol=0)
+
+    def test_translation_and_rotation(self):
+        # London orbitals: shieldings do not depend on where the molecule is.
+        q = rotation()
+        for xc in ('lda,vwn', 'pbe,pbe', 'pbe0'):
+            moved = WATER @ q.T + np.array([2.1, -.4, .9])
+            mf0 = self.lda if xc == 'lda,vwn' else \
+                converge(dft.dks.UDKS(water(WATER + self.shift)), xc, 3)
+            mf1 = converge(dft.dks.UDKS(water(moved)), xc, 3)
+            for mb in ('RKB', 'RMB'):
+                with self.subTest(xc=xc, mb=mb):
+                    sigma = nmr.DKS(mf0).run(mb=mb, conv_tol=1e-10).kernel()
+                    rot = nmr.DKS(mf1).run(mb=mb, conv_tol=1e-10).kernel()
+                    np.testing.assert_allclose(rot, q @ sigma @ q.T, atol=1e-3, rtol=0)
+
+    def test_nonrelativistic_limit(self):
+        # c -> infinity: London-orbital Kohn-Sham shieldings of nmr.RKS.
+        # See the DHF test for the overlap threshold.
+        def molecule():
+            return gto.M(atom='H 0 0 .917; F 0 0 0', basis='sto-3g', verbose=0)
+        for xc in ('lda,vwn', 'pbe,pbe'):
+            ref = converge(dft.RKS(molecule()), xc, 3)
+            nr = nmr.RKS(ref).kernel().trace(axis1=1, axis2=2) / 3
+            shifts = []
+            for k in (1, 2, 4):
+                with lib.temporary_env(scf.hf, overlap_zero_eigenvalue_threshold=1e-12), \
+                     lib.temporary_env(lib.param, LIGHT_SPEED=k/nist.ALPHA):
+                    mf = converge(dft.dks.UDKS(molecule()), xc, 3)
+                    iso = nmr.DKS(mf).kernel().trace(axis1=1, axis2=2) / 3
+                    shifts.append((iso - nr) * k**2)
+            with self.subTest(xc=xc):
+                self.assertGreater(abs(shifts[0][1]), .1)
+                for delta in shifts[1:]:
+                    np.testing.assert_allclose(delta, shifts[0], rtol=.03, atol=2e-3)
 
 
 if __name__ == '__main__':
