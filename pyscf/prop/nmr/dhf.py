@@ -173,7 +173,8 @@ def para(mol, mo10, mo_coeff, mo_occ, shielding_nuc=None, mo_energy=None):
                 para_pos[n,b,m] = p[pos].sum()
     return msc_para, para_pos, para_neg, para_occ
 
-def make_h10giao(mol, dm0, with_gaunt=False, verbose=logger.WARN):
+def make_h10giao(mol, dm0, with_gaunt=False, verbose=logger.WARN, hyb=1):
+    # hyb scales the exchange part (Dirac-Kohn-Sham hybrids)
     _check_gaunt(with_gaunt)
     if isinstance(verbose, logger.Logger):
         log = verbose
@@ -189,7 +190,7 @@ def make_h10giao(mol, dm0, with_gaunt=False, verbose=logger.WARN):
     wg = mol.intor('int1e_spgnucsp_spinor', 3)
 
     vj, vk = _call_giao_vhf1(mol, dm0)
-    h1 = vj - vk
+    h1 = vj - hyb * vk
 
     for i in range(3):
         h1[i,:n2c,:n2c] += vg[i]
@@ -220,7 +221,7 @@ def make_h10rkb(mol, dm0, gauge_orig=None, with_gaunt=False,
     return h1
 
 def make_h10rmb(mol, dm0, gauge_orig=None, with_gaunt=False,
-                verbose=logger.WARN):
+                verbose=logger.WARN, hyb=1):
     _check_gaunt(with_gaunt)
     if isinstance(verbose, logger.Logger):
         log = verbose
@@ -239,7 +240,7 @@ def make_h10rmb(mol, dm0, gauge_orig=None, with_gaunt=False,
             t1 = mol.intor('int1e_cg_sa10sp_spinor', 3)
             v1 = mol.intor('int1e_cg_sa10nucsp_spinor', 3)
             vj, vk = _call_rmb_vhf1(mol, dm0, 'cg')
-    h1 = vj - vk
+    h1 = vj - hyb * vk
 
     for i in range(3):
         t1cc = t1[i] + t1[i].conj().T

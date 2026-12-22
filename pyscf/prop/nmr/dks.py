@@ -17,12 +17,9 @@
 '''
 Dirac-Kohn-Sham NMR shielding for closed shells. EXPERIMENTAL.
 
-Stage 1: LDA, GGA and global hybrid functionals with restricted kinetic
-balance (mb='RKB') and a common gauge origin. The basis then does not
-depend on the magnetic field, and the only exchange-correlation term is
-the kernel acting on the first-order density. London orbitals and
-restricted magnetic balance need further exchange-correlation terms and
-are rejected.
+LDA, GGA and global hybrid functionals; restricted kinetic balance (RKB)
+or restricted magnetic balance (RMB), with a common gauge origin or
+London orbitals.
 
 For a closed-shell (time-reversal symmetric) reference and a magnetic
 perturbation
@@ -38,6 +35,22 @@ perturbation
   with no coupling between the components. This equals the
   multicollinear kernel at zero spin density (tested against mcfun).
 
+Field-dependent basis functions (per unit field along b, R_k the centre
+of function k, rho_k = r - R_k with London orbitals and r - G otherwise)
+
+      Phi_k^(b) = -(i/2) (R_k x r)_b Phi_k                 London, L and S
+                + (0, (1/4c) sigma.(e_b x rho_k) chi_k)    RMB, S only
+
+add two exchange-correlation terms to the first-order Fock matrix:
+
+      V^pot_kl = int v_xc (Phi_k^(b)+ Phi_l + Phi_k^+ Phi_l^(b))
+                 (and the gradient part for GGA),
+      V^ker_kl = sum_i int (K m_i^expl) Phi_k^+ Omega_i Phi_l,
+      m_i^expl = 2 Re Tr[Omega_i Phi^(b) D0 Phi^+],
+
+the second being the kernel acting on the spin density that the basis
+derivatives create from the unperturbed density matrix.
+
 The spin density is m_i = psi^+ beta Sigma_i psi by default, as in
 PySCF's DKS ground state. spin_density='sigma' uses psi^+ Sigma_i psi,
 the default of DIRAC. The two differ in the sign of the small-component
@@ -49,6 +62,7 @@ from pyscf import lib
 from pyscf.lib import logger
 from pyscf.dft import dks as dks_scf
 from pyscf.dft import r_numint, xc_deriv
+from pyscf.dft.numint import _dot_ao_ao
 from pyscf.prop.nmr import dhf as dhf_nmr
 
 SPIN_DENSITIES = ('betasigma', 'sigma')
@@ -83,7 +97,8 @@ def _check_method(mf):
     _xc_type(mf)
 
 
-def closed_shell_kernel(ni, mol, grids, xc_code, dm0, max_memory=2000):
+def closed_shell_kernel(ni, mol, grids, xc_code, dm0, max_memory=2000,
+                        with_vxc=False):
     '''Triplet kernel d^2 e_xc / ds^2 at zero spin density on the grid.
 
     Returns an array of shape (nvar, nvar, ngrids), nvar = 1 (LDA) or 4
@@ -92,7 +107,7 @@ def closed_shell_kernel(ni, mol, grids, xc_code, dm0, max_memory=2000):
     '''
     xctype = ni._xc_type(xc_code)
     if xctype == 'HF':
-        return None
+        return (None, None) if with_vxc else None
     if xctype not in ('LDA', 'GGA'):
         raise NotImplementedError('closed-shell kernel for %s' % xctype)
     ao_deriv = 1 if xctype == 'GGA' else 0
@@ -106,9 +121,13 @@ def closed_shell_kernel(ni, mol, grids, xc_code, dm0, max_memory=2000):
     rho[1:4] = 0
     col = ni.copy()
     col.collinear = 'col'
-    fxc = col.eval_xc_eff(xc_code, rho, deriv=2, xctype=xctype)[2]
+    vxc, fxc = col.eval_xc_eff(xc_code, rho, deriv=2, xctype=xctype)[1:3]
     # (up, down) -> (total, spin); keep the spin-spin block.
-    return numpy.array(xc_deriv.ud2ts(fxc)[1,:,1,:], order='C')
+    kern = numpy.array(xc_deriv.ud2ts(fxc)[1,:,1,:], order='C')
+    if with_vxc:
+        # d e_xc / d(n, grad n), shape (nvar, ngrids)
+        return numpy.array(xc_deriv.ud2ts(vxc)[0], order='C'), kern
+    return kern
 
 
 def kernel_response(ni, mol, grids, xc_code, kern, dms,
@@ -159,6 +178,207 @@ def kernel_response(ni, mol, grids, xc_code, kern, dms,
     return vmat
 
 
+_EPS = numpy.zeros((3, 3, 3))
+_EPS[0,1,2] = _EPS[1,2,0] = _EPS[2,0,1] = 1
+_EPS[0,2,1] = _EPS[2,1,0] = _EPS[1,0,2] = -1
+
+
+def _sigma_dot(a, chi):
+    """(sigma.a) chi for a two-spinor chi = (chi_a, chi_b); a[..., 3]."""
+    ca, cb = chi
+    return numpy.array([a[...,2] * ca + (a[...,0] - 1j*a[...,1]) * cb,
+                        (a[...,0] + 1j*a[...,1]) * ca - a[...,2] * cb])
+
+
+def field_derivative_ao(mol, ao, coords, mb='RMB', gauge_orig=None):
+    """Derivative of the basis spinors with respect to the magnetic field.
+
+    ao is the output of RNumInt.eval_ao(..., with_s=True): (4, ngrids, n2c)
+    or, with first derivatives, (4, 4, ngrids, n2c); the small components
+    are sigma.p chi without the factor 1/2c. The result has a leading axis
+    for the field direction and the same convention.
+    """
+    with_grad = ao.ndim == 4
+    val = ao[:,0] if with_grad else ao
+    n2c = val.shape[-1]
+    centre = numpy.zeros((n2c, 3))
+    for ia, (_, _, p0, p1) in enumerate(mol.aoslice_2c_by_atom()):
+        centre[p0:p1] = mol.atom_coord(ia)
+    london = gauge_orig is None
+    out = numpy.zeros((3,) + ao.shape, dtype=numpy.complex128)
+    if london:
+        # -(i/2) (R_k x r)_b, the same phase on large and small functions
+        f = -.5j * numpy.cross(centre[None,:,:], coords[:,None,:])
+        # d_p (R x r)_b = eps_bqp R_q
+        df = -.5j * numpy.einsum('bqp,kq->bpk', _EPS, centre)
+        for b in range(3):
+            if with_grad:
+                out[b] = ao * f[:,:,b]
+                for p in range(3):
+                    out[b,:,1+p] += val * df[b,p]
+            else:
+                out[b] = val * f[:,:,b]
+        rho = coords[:,None,:] - centre[None,:,:]
+    else:
+        rho = (coords - numpy.asarray(gauge_orig, dtype=float))[:,None,:]
+    if dhf_nmr._balance(mb) == 'RMB':
+        # physical small function (1/4c) sigma.(e_b x rho) chi, i.e.
+        # (1/2) sigma.(e_b x rho) chi in units of 1/2c
+        for b in range(3):
+            eb = numpy.eye(3)[b]
+            a = numpy.cross(eb, rho)
+            if with_grad:
+                out[b,2:,0] += .5 * _sigma_dot(a, val[:2])
+                for p in range(3):
+                    da = numpy.cross(eb, numpy.eye(3)[p])
+                    out[b,2:,1+p] += .5 * (_sigma_dot(da, val[:2]) +
+                                          _sigma_dot(a, ao[:2,1+p]))
+            else:
+                out[b,2:] += .5 * _sigma_dot(a, val[:2])
+    return out
+
+
+def _dot(mol, bra, ket, mask, shls_slice, ao_loc):
+    return _dot_ao_ao(mol, numpy.asarray(bra, order='C'),
+                      numpy.asarray(ket, order='C'), mask, shls_slice, ao_loc)
+
+
+def _pair_mat0(mol, bra, ket, w, mask, shls_slice, ao_loc):
+    """sum_g bra^+ (w0 + w.sigma) ket for two-spinors on the grid."""
+    mat = _dot(mol, bra[0], ket[0] * (w[0] + w[3])[:,None], mask, shls_slice, ao_loc)
+    mat += _dot(mol, bra[1], ket[1] * (w[0] - w[3])[:,None], mask, shls_slice, ao_loc)
+    if w[1].any() or w[2].any():
+        mat += _dot(mol, bra[0], ket[1] * (w[1] - 1j*w[2])[:,None], mask, shls_slice, ao_loc)
+        mat += _dot(mol, bra[1], ket[0] * (w[1] + 1j*w[2])[:,None], mask, shls_slice, ao_loc)
+    return mat
+
+
+def _pair_mat(mol, bra, ket, w, mask, shls_slice, ao_loc):
+    """Matrix of sum_p w[:,p] d_p (bra^+ O ket), O = (1, sigma).
+
+    bra, ket: (2, ngrids, n) with w (4, 1, ngrids), or with gradients
+    (2, 4, ngrids, n) and w (4, 4, ngrids).
+    """
+    if bra.ndim == 3:
+        return _pair_mat0(mol, bra, ket, w[:,0], mask, shls_slice, ao_loc)
+    mat = _pair_mat0(mol, bra[:,0], ket[:,0], w[:,0], mask, shls_slice, ao_loc)
+    for p in range(1, 4):
+        mat += _pair_mat0(mol, bra[:,p], ket[:,0], w[:,p], mask, shls_slice, ao_loc)
+        mat += _pair_mat0(mol, bra[:,0], ket[:,p], w[:,p], mask, shls_slice, ao_loc)
+    return mat
+
+
+def _pair_rho0(bra, c):
+    raa = numpy.einsum('gk,gk->g', bra[0].conj(), c[0])
+    rab = numpy.einsum('gk,gk->g', bra[0].conj(), c[1])
+    rba = numpy.einsum('gk,gk->g', bra[1].conj(), c[0])
+    rbb = numpy.einsum('gk,gk->g', bra[1].conj(), c[1])
+    return numpy.array([raa + rbb, rba + rab, (rba - rab) * 1j, raa - rbb])
+
+
+def _pair_rho(bra, ket, dm):
+    """(n, m_x, m_y, m_z) and gradients of sum_kl dm_lk bra_k^+ O ket_l.
+
+    Returns (4, 1, ngrids) or, with gradients, (4, 4, ngrids), complex.
+    """
+    if bra.ndim == 3:
+        return _pair_rho0(bra, ket @ dm)[:,None]
+    c = ket @ dm
+    rho = numpy.empty((4, 4, bra.shape[-2]), dtype=numpy.complex128)
+    rho[:,0] = _pair_rho0(bra[:,0], c[:,0])
+    for p in range(1, 4):
+        rho[:,p] = _pair_rho0(bra[:,p], c[:,0]) + _pair_rho0(bra[:,0], c[:,p])
+    return rho
+
+
+def explicit_xc_matrices(ni, mol, grids, xctype, vxc, kern, dm0, mb='RMB',
+                         gauge_orig=None, spin_density='betasigma',
+                         max_memory=2000, return_density=False):
+    """Exchange-correlation terms of the field-dependent basis.
+
+    vxc (nvar, ngrids) is d e_xc/d(n, grad n) and kern (nvar, nvar, ngrids)
+    the triplet kernel of the reference. Returns V^pot + V^ker for the
+    three field directions, shape (3, n4c, n4c).
+    """
+    sgn = _spin_sign(spin_density)
+    n2c = mol.nao_2c()
+    n4c = n2c * 2
+    c1 = .5 / lib.param.LIGHT_SPEED
+    ao_deriv = 1 if xctype == 'GGA' else 0
+    shls_slice = (0, mol.nbas)
+    ao_loc = mol.ao_loc_2c()
+    dmll = numpy.array(dm0[:n2c,:n2c], order='C')
+    dmss = numpy.array(dm0[n2c:,n2c:], order='C')
+    xll = numpy.zeros((3, n2c, n2c), dtype=numpy.complex128)
+    xss = numpy.zeros_like(xll)
+    kll = numpy.zeros_like(xll)
+    kss = numpy.zeros_like(xll)
+    density = []
+    p1 = 0
+    for ao, mask, weight, coords \
+            in ni.block_loop(mol, grids, n4c, ao_deriv, max_memory, with_s=True):
+        p0, p1 = p1, p1 + weight.size
+        ao1 = field_derivative_ao(mol, ao, coords, mb, gauge_orig)
+        nvar = kern.shape[0]
+        w = numpy.zeros((4, nvar, weight.size))
+        w[0] = vxc[:,p0:p1] * weight
+        k = kern[:,:,p0:p1]
+        for b in range(3):
+            xll[b] += _pair_mat(mol, ao[:2], ao1[b,:2], w, mask, shls_slice, ao_loc)
+            xss[b] += _pair_mat(mol, ao[2:], ao1[b,2:], w, mask, shls_slice, ao_loc)
+            rl = 2 * _pair_rho(ao[:2], ao1[b,:2], dmll).real
+            rs = 2 * _pair_rho(ao[2:], ao1[b,2:], dmss).real * c1**2
+            if return_density:
+                density.append((b, rl[0] + rs[0], rl[1:4] + sgn * rs[1:4]))
+            m = rl[1:4] + sgn * rs[1:4]
+            wk = numpy.zeros_like(w)
+            wk[1:4] = numpy.einsum('ixg,xyg->iyg', m, k) * weight
+            kll[b] += _pair_mat(mol, ao[:2], ao[:2], wk, mask, shls_slice, ao_loc)
+            wk[1:4] *= sgn
+            kss[b] += _pair_mat(mol, ao[2:], ao[2:], wk, mask, shls_slice, ao_loc)
+    vmat = numpy.zeros((3, n4c, n4c), dtype=numpy.complex128)
+    vmat[:,:n2c,:n2c] = xll + xll.conj().transpose(0, 2, 1) + kll
+    vmat[:,n2c:,n2c:] = (xss + xss.conj().transpose(0, 2, 1) + kss) * c1**2
+    if return_density:
+        return vmat, density
+    return vmat
+
+
+def get_fock(nmrobj, dm0=None, gauge_orig=None):
+    """First-order Fock matrix with respect to the magnetic field at fixed
+    density matrix: one-electron and Coulomb terms, scaled exact exchange
+    and the exchange-correlation terms of the field-dependent basis."""
+    mf = nmrobj._scf
+    nmrobj._check_method(mf)
+    mol = nmrobj.mol
+    if dm0 is None: dm0 = mf.make_rdm1()
+    if gauge_orig is None: gauge_orig = nmrobj.gauge_orig
+    log = logger.Logger(nmrobj.stdout, nmrobj.verbose)
+    t0 = (logger.process_clock(), logger.perf_counter())
+    mb = dhf_nmr._balance(nmrobj.mb)
+    xctype, hyb = _xc_type(mf)
+    if mb == 'RMB':
+        h1 = dhf_nmr.make_h10rmb(mol, dm0, gauge_orig, verbose=log, hyb=hyb)
+    else:
+        h1 = dhf_nmr.make_h10rkb(mol, dm0, gauge_orig, verbose=log)
+    if gauge_orig is None:
+        h1 += dhf_nmr.make_h10giao(mol, dm0, verbose=log, hyb=hyb)
+    t0 = log.timer('first-order Fock matrix without XC', *t0)
+    if xctype != 'HF' and (mb == 'RMB' or gauge_orig is None):
+        if mf.grids.coords is None:
+            mf.grids.build(with_non0tab=True)
+        max_memory = max(2000, mf.max_memory * .8 - lib.current_memory()[0])
+        vxc, kern = closed_shell_kernel(mf._numint, mol, mf.grids, mf.xc, dm0,
+                                        max_memory, with_vxc=True)
+        h1 += explicit_xc_matrices(mf._numint, mol, mf.grids, xctype, vxc,
+                                   kern, dm0, mb, gauge_orig,
+                                   nmrobj.spin_density, max_memory)
+        log.timer('XC terms of the field-dependent basis', *t0)
+    if nmrobj.chkfile:
+        lib.chkfile.dump(nmrobj.chkfile, 'nmr/h1', h1)
+    return h1
+
+
 def gen_vind(mf, mo_coeff, mo_occ, spin_density='betasigma'):
     '''Induced potential: triplet kernel plus scaled exact exchange.
 
@@ -207,16 +427,8 @@ class NMR(dhf_nmr.NMR):
     def _check_method(self, mf):
         _check_method(mf)
         _spin_sign(self.spin_density)
-        # The exchange-correlation terms of a field-dependent basis are
-        # not implemented yet.
-        if self.gauge_orig is None:
-            raise NotImplementedError(
-                'DKS shielding with London orbitals. Use mb="RKB" and a '
-                'common gauge origin.')
-        if dhf_nmr._balance(self.mb) != 'RKB':
-            raise NotImplementedError(
-                'DKS shielding with restricted magnetic balance. Use '
-                'mb="RKB" and a common gauge origin.')
+
+    make_h10 = get_fock = get_fock
 
     def gen_vind(self, mf, mo_coeff, mo_occ):
         return gen_vind(mf, mo_coeff, mo_occ, self.spin_density)
