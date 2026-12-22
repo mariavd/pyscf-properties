@@ -27,7 +27,9 @@ DHF = dhf.NMR
 try:
     from pyscf.prop.nmr import rks
     from pyscf.prop.nmr import uks
+    from pyscf.prop.nmr import dks
     RKS = rks.NMR
     UKS = uks.NMR
+    DKS = dks.NMR
 except ImportError:
     pass

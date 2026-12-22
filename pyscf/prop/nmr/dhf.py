@@ -46,9 +46,7 @@ def _check_gaunt(with_gaunt):
         raise NotImplementedError('Gaunt NMR response is not implemented')
 
 
-def _check_method(mf):
-    if isinstance(mf, scf.hf.KohnShamDFT):
-        raise NotImplementedError('DKS shielding requires XC kernel and field derivatives')
+def _check_hamiltonian(mf):
     if not isinstance(mf, scf.dhf.DHF):
         raise TypeError('Four-component NMR requires a DHF reference')
     _check_gaunt(mf.with_gaunt)
@@ -57,6 +55,13 @@ def _check_method(mf):
     # Both the London and RMB derivative builds include (SS|SS) terms.
     if not mf.with_ssss:
         raise NotImplementedError('DHF shielding requires full (SS|SS) integrals')
+
+
+def _check_method(mf):
+    if isinstance(mf, scf.hf.KohnShamDFT):
+        raise NotImplementedError('nmr.DHF does not support DKS references. '
+                                  'Use nmr.DKS (pyscf.prop.nmr.dks).')
+    _check_hamiltonian(mf)
 
 
 def _check_scf_tolerance(nmrobj, mf):
@@ -255,7 +260,7 @@ def make_h10(mol, dm0, gauge_orig=None, mb='RMB', with_gaunt=False,
 
 def get_fock(nmrobj, dm0=None, gauge_orig=None):
     """First order Fock matrix wrt external magnetic field."""
-    _check_method(nmrobj._scf)
+    nmrobj._check_method(nmrobj._scf)
     if dm0 is None: dm0 = nmrobj._scf.make_rdm1()
     if gauge_orig is None: gauge_orig = nmrobj.gauge_orig
     t0 = (logger.process_clock(), logger.perf_counter())
@@ -411,7 +416,7 @@ def _solve_withs1_real(fvind, mo_energy, mo_occ, h1, s1, max_cycle=50,
 def solve_mo1(nmrobj, mo_energy=None, mo_coeff=None, mo_occ=None,
               h1=None, s1=None, with_cphf=None):
     mf = nmrobj._scf
-    _check_method(mf)
+    nmrobj._check_method(mf)
     _balance(nmrobj.mb)
     if mo_energy is None:
         mo_energy = mf.mo_energy
@@ -436,7 +441,7 @@ def solve_mo1(nmrobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     if s1 is None:
         s1 = lib.einsum('xpq,pi,qj->xij', nmrobj.get_ovlp(nmrobj.mol),
                         mo_coeff.conj(), orbo)
-    vind = with_cphf if callable(with_cphf) else gen_vind(mf, mo_coeff, mo_occ)
+    vind = with_cphf if callable(with_cphf) else nmrobj.gen_vind(mf, mo_coeff, mo_occ)
     mo10, mo_e10 = _solve_withs1_real(vind, mo_energy, mo_occ, h1, s1,
                                       nmrobj.max_cycle_cphf, nmrobj.conv_tol,
                                       verbose=log)
@@ -457,9 +462,15 @@ class NMR(rhf_nmr.NMR):
         logger.info(self, 'MB basis = %s', self.mb)
         return self
 
+    def _check_method(self, mf):
+        _check_method(mf)
+
+    def gen_vind(self, mf, mo_coeff, mo_occ):
+        return gen_vind(mf, mo_coeff, mo_occ)
+
     def shielding(self, mo1=None):
         mf = self._scf
-        _check_method(mf)
+        self._check_method(mf)
         _balance(self.mb)
         if not mf.converged or mf.mo_energy is None:
             raise RuntimeError('DHF shielding requires a converged SCF reference')
@@ -495,7 +506,7 @@ class NMR(rhf_nmr.NMR):
         return e11
 
     def dia(self, mol=None, dm0=None, gauge_orig=None, shielding_nuc=None):
-        _check_method(self._scf)
+        self._check_method(self._scf)
         if mol is None: mol = self.mol
         if gauge_orig is None: gauge_orig = self.gauge_orig
         if shielding_nuc is None: shielding_nuc = self.shielding_nuc
@@ -506,7 +517,7 @@ class NMR(rhf_nmr.NMR):
     def para(self, mol=None, mo10=None, mo_coeff=None, mo_occ=None,
              shielding_nuc=None, mo_energy=None):
         mf = self._scf
-        _check_method(mf)
+        self._check_method(mf)
         if mol is None: mol = self.mol
         if mo_coeff is None: mo_coeff = mf.mo_coeff
         if mo_occ is None: mo_occ = mf.mo_occ
