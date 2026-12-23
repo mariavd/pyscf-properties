@@ -228,6 +228,37 @@ class TestDKSFieldDependentBasis(unittest.TestCase):
                     fd = (values(xyz+d, mb, orig) - values(xyz-d, mb, orig)) / 2e-4
                     np.testing.assert_allclose(a1[:,:,1+p], fd, atol=1e-6)
 
+    def test_block_size(self):
+        # The grid blocks follow max_memory (the field derivatives of the
+        # basis need several times the memory of the basis itself), and the
+        # result does not depend on them.
+        mf = self.lda
+        mol = mf.mol
+        ngrids = mf.grids.weights.size
+        n2c = mol.nao_2c()
+        blk = dks.r_numint.BLKSIZE
+        for ncomp in (1, 4):
+            for mem in (1e-3, 1, 50):
+                size = dks._explicit_blksize(mf.grids, n2c, ncomp, mem)
+                self.assertEqual(size % blk, 0)
+                self.assertGreaterEqual(size, blk)
+                if size > blk:
+                    # 8 times the basis spinors of a block fit
+                    self.assertLessEqual(8 * 4 * ncomp * n2c * 16 * size, mem * 1e6)
+        self.assertEqual(dks._explicit_blksize(mf.grids, n2c, 4, 1e9),
+                         (ngrids + blk - 1) // blk * blk)
+        rng = np.random.default_rng(1)
+        for xctype, nvar in (('LDA', 1), ('GGA', 4)):
+            vxc = rng.normal(size=(nvar, ngrids))
+            kern = rng.normal(size=(nvar, nvar, ngrids))
+            kern = kern + kern.transpose(1, 0, 2)
+            with self.subTest(xctype=xctype):
+                one, many = [dks.explicit_xc_matrices(
+                    mf._numint, mol, mf.grids, xctype, vxc, kern, mf.make_rdm1(),
+                    'RMB', None, max_memory=mem) for mem in (2000, 1)]
+                self.assertLess(dks._explicit_blksize(mf.grids, n2c, nvar, 1), ngrids / 10)
+                np.testing.assert_allclose(many, one, atol=1e-11 * abs(one).max())
+
     def test_overlap_limit(self):
         # With v_xc = 1 and no kernel the potential term is the analytic
         # first-order overlap matrix. The charge density created by the

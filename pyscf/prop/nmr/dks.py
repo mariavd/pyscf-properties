@@ -291,6 +291,21 @@ def _pair_rho(bra, ket, dm):
     return rho
 
 
+def _explicit_blksize(grids, n2c, ncomp, max_memory):
+    '''Grid points per block of explicit_xc_matrices for max_memory (MB).
+
+    Complex numbers per grid point and basis function: 4*ncomp for the
+    basis spinors, three times that for their field derivatives, and
+    temporary products of the same size. The factors are measured: peak
+    use was 7.9 (PBE) and 10.9 (LDA) times the basis spinors for H2O with
+    uncontracted cc-pVDZ.
+    '''
+    blk = r_numint.BLKSIZE
+    per_point = (9 if ncomp > 1 else 12) * 4 * ncomp * n2c * 16
+    blksize = int(max_memory * 1e6 / (per_point * blk)) * blk
+    return max(blk, min(blksize, (grids.weights.size + blk - 1) // blk * blk))
+
+
 def explicit_xc_matrices(ni, mol, grids, xctype, vxc, kern, dm0, mb='RMB',
                          gauge_orig=None, spin_density='betasigma',
                          max_memory=2000, return_density=False):
@@ -315,8 +330,12 @@ def explicit_xc_matrices(ni, mol, grids, xctype, vxc, kern, dm0, mb='RMB',
     kss = numpy.zeros_like(xll)
     density = []
     p1 = 0
+    # block_loop sizes its blocks for the basis spinors alone; the field
+    # derivatives need several times that
+    blksize = _explicit_blksize(grids, n2c, 4 if xctype == 'GGA' else 1, max_memory)
     for ao, mask, weight, coords \
-            in ni.block_loop(mol, grids, n4c, ao_deriv, max_memory, with_s=True):
+            in ni.block_loop(mol, grids, n2c, ao_deriv, max_memory,
+                             blksize=blksize, with_s=True):
         p0, p1 = p1, p1 + weight.size
         ao1 = field_derivative_ao(mol, ao, coords, mb, gauge_orig)
         nvar = kern.shape[0]
