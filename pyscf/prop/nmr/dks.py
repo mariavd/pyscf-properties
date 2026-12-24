@@ -143,10 +143,13 @@ def kernel_response(ni, mol, grids, xc_code, kern, dms,
     vmat = numpy.zeros((len(dms), n4c, n4c), dtype=numpy.complex128)
     if kern is None:
         return vmat
+    # The hermi=1 branch of _mcol_gga_vxc_mat (PySCF 2.15) has only one of the
+    # two gradient terms of the alpha-beta block, twice. That adds a
+    # time-even matrix to the time-odd kernel matrix. hermi=0 is complete.
     if xctype == 'LDA':
-        fmat, ao_deriv = r_numint._mcol_lda_vxc_mat, 0
+        fmat, ao_deriv, hermi = r_numint._mcol_lda_vxc_mat, 0, 1
     else:
-        fmat, ao_deriv = r_numint._mcol_gga_vxc_mat, 1
+        fmat, ao_deriv, hermi = r_numint._mcol_gga_vxc_mat, 1, 0
     c1 = .5 / lib.param.LIGHT_SPEED
     shls_slice = (0, mol.nbas)
     ao_loc = mol.ao_loc_2c()
@@ -170,11 +173,14 @@ def kernel_response(ni, mol, grids, xc_code, kern, dms,
                 v1[1:4] = numpy.einsum('ixg,xyg->iyg', m, k)
             # on_LL=False flips the sign of the spin potential (beta Sigma).
             matll[i] += fmat(mol, ao[:2], weight, None, v1, mask, shls_slice,
-                             ao_loc, 1, True)
+                             ao_loc, hermi, True)
             matss[i] += fmat(mol, ao[2:], weight, None, v1, mask, shls_slice,
-                             ao_loc, 1, sgn > 0)
-    vmat[:,:n2c,:n2c] = matll + matll.conj().transpose(0, 2, 1)
-    vmat[:,n2c:,n2c:] = (matss + matss.conj().transpose(0, 2, 1)) * c1**2
+                             ao_loc, hermi, sgn > 0)
+    if hermi:
+        matll = matll + matll.conj().transpose(0, 2, 1)
+        matss = matss + matss.conj().transpose(0, 2, 1)
+    vmat[:,:n2c,:n2c] = matll
+    vmat[:,n2c:,n2c:] = matss * c1**2
     return vmat
 
 
