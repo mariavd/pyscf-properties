@@ -549,6 +549,45 @@ class TestDKSReferencePrograms(unittest.TestCase):
         np.testing.assert_allclose(sigma0, nosdft, atol=1e-3, rtol=0)
         self.assertGreater(abs(dirac - nosdft).max(), .15)
 
+    def test_dirac_camb3lyp_common_origin(self):
+        # DIRAC 24.0, .DFT CAMB3LYP (alpha 0.19, beta 0.46, mu 0.33), RKB,
+        # gauge origin (0, 0, 0), .BETASIGMA; E = -76.457362111066 hartree;
+        # computed 24 December 2026. DIRAC's CAM-B3LYP with London orbitals
+        # is wrong (O 2072 ppm) and cannot serve as a reference.
+        dirac = tensors("""
+            84.145982 -23.405886 51.631486; -3.081717 136.154904 4.156585;
+            31.487216 16.320557 111.417138
+            30.986965 -3.125140 -3.194730; -2.656917 15.748782 -1.463874;
+            -6.723156 -1.062017 15.776140
+            15.127127 0.833651 -4.056275; 0.269928 21.073340 -11.650669;
+            -2.472041 -9.820159 23.301191""")
+        self.assertAlmostEqual(self.reference('camb3lyp').e_tot, -76.4573621111, 6)
+        sigma = self.shielding('camb3lyp', 'RKB', (0., 0., 0.), 'betasigma')
+        np.testing.assert_allclose(sigma, dirac, atol=1e-3, rtol=0)
+
+    def test_dirac_m06l_common_origin(self):
+        # DIRAC 24.0, M06-L, RKB, gauge origin (0, 0, 0), .BETASIGMA;
+        # E = -76.473015002959 hartree; computed 24 December 2026. DIRAC
+        # keeps the field-free kinetic energy density (tau_gauge='none'),
+        # so this tests the kernel of tau and nothing of the vector
+        # potential; 'ms' differs by 7.8 ppm and 'dobson' by 0.03 ppm.
+        dirac = tensors("""
+            123.581289 -18.214395 33.695989; -3.155743 157.631925 -2.029810;
+            18.778248 6.974195 140.096526
+            32.514535 -6.050201 -0.177623; -3.149091 13.724183 -1.390559;
+            -8.008855 0.510412 12.277664
+            10.049745 1.996516 -4.714486; -1.393616 19.750154 -14.061117;
+            -0.047719 -12.156940 22.561171""")
+        obj = nmr.DKS(self.reference('m06l'))
+        obj.mb, obj.gauge_orig, obj.conv_tol = 'RKB', (0., 0., 0.), 1e-10
+        obj.tau_gauge = 'none'
+        sigma = obj.kernel()
+        # 1.4e-4 ppm with 250 radial and 974 angular points; M06-L is
+        # sensitive to the grid, and level 3 gives 8e-3 ppm
+        np.testing.assert_allclose(sigma, dirac, atol=2e-2, rtol=0)
+        obj.tau_gauge = 'ms'
+        self.assertGreater(abs(obj.kernel() - dirac).max(), 5.)
+
     def test_respect_lda_london(self):
         # ReSpect 5.2.0-beta.13, mdks/svwn5, RMB with London orbitals;
         # E = -75.922514872543 hartree. ReSpect uses the spin density Sigma
