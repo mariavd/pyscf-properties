@@ -7,7 +7,11 @@ kernel is new relative to DHF.
 TestDKSFieldDependentBasis: London orbitals and restricted magnetic
 balance, which add exchange-correlation terms to the first-order Fock
 matrix.
+
+TestDKSReferencePrograms (slow, PYSCF_SLOW_TESTS=1): tensors of DIRAC and
+ReSpect for water.
 """
+import os
 import unittest
 
 import numpy as np
@@ -377,6 +381,108 @@ class TestDKSFieldDependentBasis(unittest.TestCase):
                 self.assertGreater(abs(shifts[0][1]), .1)
                 for delta in shifts[1:]:
                     np.testing.assert_allclose(delta, shifts[0], rtol=.03, atol=2e-3)
+
+
+REFERENCE_WATER = """O 0.6000000000 -0.5000000000 0.7000000000
+H 1.4941807342 -0.6689189525 0.4031177976
+H 0.4431218323 -1.1590357676 1.3762343806"""
+
+
+def tensors(text):
+    return np.array([float(x) for x in text.replace(';', ' ').split()]).reshape(3, 3, 3)
+
+
+@unittest.skipUnless(os.environ.get('PYSCF_SLOW_TESTS'), 'slow; set PYSCF_SLOW_TESTS=1')
+class TestDKSReferencePrograms(unittest.TestCase):
+    """Shielding tensors of other programs for water (angstrom, not in a
+    symmetric orientation), uncontracted cc-pVDZ, point nuclei,
+    Dirac-Coulomb with all (SS|SS) integrals; computed 22 December 2026.
+    Index order of PySCF (field, nuclear moment): both programs print the
+    transpose. Atoms O, H, H; ppm.
+
+    With the grids of the comparison (250 radial and 974 angular points in
+    PySCF) the programs agree within 3e-4 ppm. The tests use grid level 3,
+    which changes the PBE tensors by up to 3e-4 ppm; the tolerance is
+    1e-3 ppm.
+    """
+    @classmethod
+    def setUpClass(cls):
+        cls.mol = gto.M(atom=REFERENCE_WATER, basis='unc-cc-pvdz', verbose=0)
+        cls.mfs = {}
+
+    def reference(self, xc):
+        # all 160 spinors: the smallest overlap eigenvalue is 9.4e-7
+        if xc not in self.mfs:
+            with lib.temporary_env(scf.hf, overlap_zero_eigenvalue_threshold=1e-12):
+                self.mfs[xc] = converge(dft.dks.UDKS(self.mol), xc, 3)
+        mf = self.mfs[xc]
+        self.assertEqual(mf.mo_coeff.shape[1], 2*self.mol.nao_2c())
+        return mf
+
+    def shielding(self, xc, mb, gauge_orig, spin_density, cphf=True):
+        obj = nmr.DKS(self.reference(xc))
+        obj.mb, obj.gauge_orig, obj.spin_density = mb, gauge_orig, spin_density
+        obj.cphf, obj.conv_tol = cphf, 1e-10
+        return obj.kernel()
+
+    def test_dirac_lda_common_origin(self):
+        # DIRAC 24.0, .DFT LDA, RKB, gauge origin (0, 0, 0), .BETASIGMA;
+        # E = -75.922514874660749 hartree; c = 137.03599967994 in both
+        dirac = tensors("""
+            87.25078945 -24.39918098 52.13332819; -4.07614097 139.83283065 4.34217637;
+            32.30543675 16.15145110 113.93621225
+            30.80768934 -3.07141209 -3.29291024; -2.71597539 15.67719748 -1.49324974;
+            -6.63737534 -1.12856593 15.73699406
+            15.14230782 0.76097405 -3.96143989; 0.32523774 21.00300943 -11.60827378;
+            -2.55162017 -9.75913129 23.17169669""")
+        # the same with .NOSDFT: no kernel
+        nosdft = tensors("""
+            87.06071951 -24.44421800 52.16110332; -4.11650672 139.65868339 4.31380907;
+            32.32529768 16.12956517 113.72463335
+            30.80604497 -3.07352760 -3.29345840; -2.71854565 15.66086042 -1.48316770;
+            -6.63802944 -1.11955618 15.72055576
+            15.11690241 0.76494977 -3.95781189; 0.33132453 20.99708315 -11.61365581;
+            -2.54862799 -9.76345920 23.16625434""")
+        self.assertAlmostEqual(self.reference('lda,vwn').e_tot, -75.9225148747, 6)
+        sigma = self.shielding('lda,vwn', 'RKB', (0., 0., 0.), 'betasigma')
+        np.testing.assert_allclose(sigma, dirac, atol=1e-3, rtol=0)
+        # without exact exchange and with a field-independent basis the
+        # uncoupled result has no kernel
+        sigma0 = self.shielding('lda,vwn', 'RKB', (0., 0., 0.), 'betasigma', cphf=False)
+        np.testing.assert_allclose(sigma0, nosdft, atol=1e-3, rtol=0)
+        self.assertGreater(abs(dirac - nosdft).max(), .15)
+
+    def test_respect_lda_london(self):
+        # ReSpect 5.2.0-beta.13, mdks/svwn5, RMB with London orbitals;
+        # E = -75.922514872543 hartree. ReSpect uses the spin density Sigma
+        # and c = 137.035999074.
+        respect = tensors("""
+            360.1111930085 -3.8627975950 -8.6343615260; -3.8627973410 351.1603101748 -11.7994200109;
+            -8.6343613703 -11.7994196978 351.0352188060
+            41.5411506953 -1.2992133748 -7.2612910643; -2.8210388164 25.9871061591 0.3181607770;
+            -5.8820490677 -0.4476611954 28.1374989974
+            27.4168859004 1.8162642897 -2.9771790952; 3.3380896164 33.3831463651 -9.4843600447;
+            -4.3564211221 -8.7185380750 34.8657238648""")
+        sigma = self.shielding('lda,vwn', 'RMB', None, 'sigma')
+        np.testing.assert_allclose(sigma, respect, atol=1e-3, rtol=0)
+        # beta Sigma differs by 0.0076 ppm on O
+        other = self.shielding('lda,vwn', 'RMB', None, 'betasigma')
+        self.assertGreater(abs(other - respect).max(), 5e-3)
+
+    def test_respect_pbe_london(self):
+        # ReSpect 5.2.0-beta.13, mdks/pbe with noncollinearity v2018, RMB
+        # with London orbitals; E = -76.399146824777 hartree. ReSpect's
+        # default scheme (v2005) differs by up to 0.03 ppm.
+        respect = tensors("""
+            354.3307059046 -3.9897219226 -9.3249588927; -3.9897237180 344.7005441410 -12.5708574188;
+            -9.3249655136 -12.5708567954 344.7004670610
+            41.6283660622 -1.0698539168 -7.1769699681; -2.7318134037 26.7348318372 0.2008701415;
+            -5.6707228915 -0.6354713028 28.8692272462
+            28.2777631142 1.6514799812 -2.9249687265; 3.3134396427 33.7257520652 -9.1771820998;
+            -4.4312151390 -8.3408397804 35.2289105835""")
+        self.assertAlmostEqual(self.reference('pbe,pbe').e_tot, -76.3991468121, 5)
+        sigma = self.shielding('pbe,pbe', 'RMB', None, 'sigma')
+        np.testing.assert_allclose(sigma, respect, atol=1e-3, rtol=0)
 
 
 if __name__ == '__main__':
