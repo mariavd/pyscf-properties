@@ -134,13 +134,13 @@ class TestDKSResponse(unittest.TestCase):
         with self.assertRaisesRegex(TypeError, 'Dirac-Kohn-Sham'):
             nmr.DKS(scf.dhf.DHF(mol)).kernel()
         self.assertEqual(nmr.DKS(self.lda).mb, 'RMB')
-        for xc, msg in (('tpss', 'meta-GGA'), ('camb3lyp', 'range-separated'),
-                        ('wb97x_v', 'range-separated|nonlocal')):
-            mf = dft.dks.UDKS(mol)
-            mf.xc = xc
-            with self.subTest(xc=xc), lib.temporary_env(mf, converged=True):
-                with self.assertRaisesRegex(NotImplementedError, msg):
-                    rkb(mf).kernel()
+        mf = dft.dks.UDKS(mol)
+        mf.xc = 'wb97x_v'
+        with lib.temporary_env(mf, converged=True):
+            with self.assertRaisesRegex(NotImplementedError, 'nonlocal'):
+                rkb(mf).kernel()
+        with self.assertRaisesRegex(ValueError, 'tau_gauge'):
+            rkb(self.lda, tau_gauge='gi').kernel()
         with self.assertRaisesRegex(ValueError, 'spin_density'):
             rkb(self.lda, spin_density='alpha').kernel()
 
@@ -187,9 +187,9 @@ class TestDKSResponse(unittest.TestCase):
         self.assertGreater(diff, 1e-8)
         self.assertLess(diff, .1)
 
-    def _finite_field(self, mf, collinear):
+    def _finite_field(self, mf, collinear, **kwargs):
         mol = mf.mol
-        obj = rkb(mf, shielding_nuc=[0])
+        obj = rkb(mf, shielding_nuc=[0], **kwargs)
         sigma = obj.kernel()[0]
         np.testing.assert_array_equal(obj.dia(), 0.)
         h0 = mf.get_hcore()
@@ -213,7 +213,7 @@ class TestDKSResponse(unittest.TestCase):
 
         # The kernel changes these elements by up to 0.07 (LDA) and 0.10
         # ppm (PBE); finite field and response agree to 2e-4 ppm.
-        uncoupled = rkb(mf, shielding_nuc=[0], cphf=False).kernel()[0]
+        uncoupled = rkb(mf, shielding_nuc=[0], cphf=False, **kwargs).kernel()[0]
         self.assertGreater(abs(uncoupled - sigma).max(), .05)
         h = 1e-3
         for b in range(3):
@@ -227,6 +227,59 @@ class TestDKSResponse(unittest.TestCase):
     @unittest.skipIf(mcfun is None, 'mcfun library not found')
     def test_finite_field_pbe(self):
         self._finite_field(converge(dft.dks.UDKS(water()), 'pbe,pbe'), 'mcol')
+
+    @unittest.skipIf(mcfun is None, 'mcfun library not found')
+    def test_finite_field_range_separated(self):
+        self._finite_field(converge(dft.dks.UDKS(water()), 'camb3lyp'), 'mcol')
+
+    @unittest.skipUnless(mcfun and os.environ.get('PYSCF_SLOW_TESTS'),
+                         'slow (15 minutes); needs mcfun and PYSCF_SLOW_TESTS=1')
+    def test_finite_field_meta_gga(self):
+        # PySCF's ground state uses the field-free tau, which is the
+        # response with tau_gauge='none'. Tests the kernel of tau.
+        mf = converge(dft.dks.UDKS(water()), 'tpss')
+        self._finite_field(mf, 'mcol', tau_gauge='none')
+
+    def test_current_dependent_tau_has_no_vector_potential(self):
+        # tau(pi) - |j(pi)|^2/2n does not depend on the vector potential at
+        # fixed orbitals: with a field-independent basis the explicit terms
+        # of the two parts cancel. tau(pi) alone keeps v_tau A.j. What is
+        # left is the kernel acting on the tau of the spin density, which
+        # changes by A.j_s with the spin current j_s of the ground state
+        # (from spin-orbit coupling; 2e-6 here).
+        mf = converge(dft.dks.UDKS(water()), 'tpss')
+        mol, ni, grids = mf.mol, mf._numint, mf.grids
+        dm0 = mf.make_rdm1()
+        vxc, kern = dks.closed_shell_kernel(ni, mol, grids, mf.xc, dm0, with_vxc=True)
+        self.assertEqual(kern.shape, (5, 5, grids.weights.size))
+        kcur = dks.current_kernel(ni, mol, grids, mf.xc, dm0, vxc)
+        args = (ni, mol, grids, 'MGGA', vxc, kern, dm0, 'RKB', (.1, -.2, .3))
+        ms = dks.explicit_xc_matrices(*args, tau_gauge='ms')
+        dobson = dks.explicit_xc_matrices(*args, tau_gauge='dobson', kcur=kcur)
+        none = dks.explicit_xc_matrices(*args, tau_gauge='none')
+        self.assertGreater(abs(ms).max(), 1e-3)
+        self.assertLess(abs(dobson).max(), 1e-3 * abs(ms).max())
+        args = args[:5] + (0*kern,) + args[6:]
+        dobson = dks.explicit_xc_matrices(*args, tau_gauge='dobson', kcur=kcur)
+        self.assertLess(abs(dobson).max(), 1e-10)
+        self.assertEqual(abs(none).max(), 0)
+        with self.assertRaisesRegex(ValueError, 'current'):
+            dks.explicit_xc_matrices(*args, tau_gauge='dobson')
+
+    def test_range_separation_limit(self):
+        # omega -> 0: the long-range operator erf(omega r12)/r12 vanishes
+        # (up to a constant) and only the short-range fraction is left.
+        part = ' + .5*slater, vwn'
+        ref = rkb(converge(dft.dks.UDKS(water()), '.2*HF' + part)).kernel()
+        for xc, same in (('.2*SR_HF(0.001) + .5*LR_HF(0.001)', True),
+                         ('.2*SR_HF(0.4) + .5*LR_HF(0.4)', False)):
+            mf = converge(dft.dks.UDKS(water()), xc + part)
+            self.assertIsNotNone(dks._xc_type(mf)[2])
+            sigma = rkb(mf).kernel()
+            if same:
+                np.testing.assert_allclose(sigma, ref, atol=1e-5, rtol=0)
+            else:
+                self.assertGreater(abs(sigma - ref).max(), 1.)
 
 
 SCHEMES = (('RKB', None), ('RMB', None), ('RMB', (.1, -.2, .3)))
@@ -376,7 +429,7 @@ class TestDKSFieldDependentBasis(unittest.TestCase):
     def test_translation_and_rotation(self):
         # London orbitals: shieldings do not depend on where the molecule is.
         q = rotation()
-        for xc in ('lda,vwn', 'pbe,pbe', 'pbe0'):
+        for xc in ('lda,vwn', 'pbe,pbe', 'pbe0', 'camb3lyp'):
             moved = WATER @ q.T + np.array([2.1, -.4, .9])
             mf0 = self.lda if xc == 'lda,vwn' else \
                 converge(dft.dks.UDKS(water(WATER + self.shift)), xc, 3)
@@ -387,12 +440,31 @@ class TestDKSFieldDependentBasis(unittest.TestCase):
                     rot = nmr.DKS(mf1).run(mb=mb, conv_tol=1e-10).kernel()
                     np.testing.assert_allclose(rot, q @ sigma @ q.T, atol=1e-3, rtol=0)
 
+    def test_translation_and_rotation_meta_gga(self):
+        # Both gauge-invariant forms of tau pass; the field-free tau fails.
+        q = rotation()
+        moved = WATER @ q.T + np.array([2.1, -.4, .9])
+        mf0 = converge(dft.dks.UDKS(water(WATER + self.shift)), 'tpss', 3)
+        mf1 = converge(dft.dks.UDKS(water(moved)), 'tpss', 3)
+        iso = {}
+        for mb, tau_gauge in (('RMB', 'dobson'), ('RMB', 'ms'), ('RKB', 'none')):
+            with self.subTest(mb=mb, tau_gauge=tau_gauge):
+                sigma, rot = (nmr.DKS(mf).run(mb=mb, tau_gauge=tau_gauge,
+                                              conv_tol=1e-10).kernel() for mf in (mf0, mf1))
+                iso[mb, tau_gauge] = sigma[0].trace() / 3
+                diff = abs(rot - q @ sigma @ q.T).max()
+                if tau_gauge == 'none':
+                    self.assertGreater(diff, .1)
+                else:
+                    self.assertLess(diff, 1e-3)
+        self.assertGreater(abs(iso['RMB', 'ms'] - iso['RMB', 'dobson']), 1.)
+
     def test_nonrelativistic_limit(self):
         # c -> infinity: London-orbital Kohn-Sham shieldings of nmr.RKS.
         # See the DHF test for the overlap threshold.
         def molecule():
             return gto.M(atom='H 0 0 .917; F 0 0 0', basis='sto-3g', verbose=0)
-        for xc in ('lda,vwn', 'pbe,pbe'):
+        for xc in ('lda,vwn', 'pbe,pbe', 'camb3lyp'):
             ref = converge(dft.RKS(molecule()), xc, 3)
             nr = nmr.RKS(ref).kernel().trace(axis1=1, axis2=2) / 3
             shifts = []
@@ -476,6 +548,45 @@ class TestDKSReferencePrograms(unittest.TestCase):
         sigma0 = self.shielding('lda,vwn', 'RKB', (0., 0., 0.), 'betasigma', cphf=False)
         np.testing.assert_allclose(sigma0, nosdft, atol=1e-3, rtol=0)
         self.assertGreater(abs(dirac - nosdft).max(), .15)
+
+    def test_dirac_camb3lyp_common_origin(self):
+        # DIRAC 24.0, .DFT CAMB3LYP (alpha 0.19, beta 0.46, mu 0.33), RKB,
+        # gauge origin (0, 0, 0), .BETASIGMA; E = -76.457362111066 hartree;
+        # computed 24 December 2026. DIRAC's CAM-B3LYP with London orbitals
+        # is wrong (O 2072 ppm) and cannot serve as a reference.
+        dirac = tensors("""
+            84.145982 -23.405886 51.631486; -3.081717 136.154904 4.156585;
+            31.487216 16.320557 111.417138
+            30.986965 -3.125140 -3.194730; -2.656917 15.748782 -1.463874;
+            -6.723156 -1.062017 15.776140
+            15.127127 0.833651 -4.056275; 0.269928 21.073340 -11.650669;
+            -2.472041 -9.820159 23.301191""")
+        self.assertAlmostEqual(self.reference('camb3lyp').e_tot, -76.4573621111, 6)
+        sigma = self.shielding('camb3lyp', 'RKB', (0., 0., 0.), 'betasigma')
+        np.testing.assert_allclose(sigma, dirac, atol=1e-3, rtol=0)
+
+    def test_dirac_m06l_common_origin(self):
+        # DIRAC 24.0, M06-L, RKB, gauge origin (0, 0, 0), .BETASIGMA;
+        # E = -76.473015002959 hartree; computed 24 December 2026. DIRAC
+        # keeps the field-free kinetic energy density (tau_gauge='none'),
+        # so this tests the kernel of tau and nothing of the vector
+        # potential; 'ms' differs by 7.8 ppm and 'dobson' by 0.03 ppm.
+        dirac = tensors("""
+            123.581289 -18.214395 33.695989; -3.155743 157.631925 -2.029810;
+            18.778248 6.974195 140.096526
+            32.514535 -6.050201 -0.177623; -3.149091 13.724183 -1.390559;
+            -8.008855 0.510412 12.277664
+            10.049745 1.996516 -4.714486; -1.393616 19.750154 -14.061117;
+            -0.047719 -12.156940 22.561171""")
+        obj = nmr.DKS(self.reference('m06l'))
+        obj.mb, obj.gauge_orig, obj.conv_tol = 'RKB', (0., 0., 0.), 1e-10
+        obj.tau_gauge = 'none'
+        sigma = obj.kernel()
+        # 1.4e-4 ppm with 250 radial and 974 angular points; M06-L is
+        # sensitive to the grid, and level 3 gives 8e-3 ppm
+        np.testing.assert_allclose(sigma, dirac, atol=2e-2, rtol=0)
+        obj.tau_gauge = 'ms'
+        self.assertGreater(abs(obj.kernel() - dirac).max(), 5.)
 
     def test_respect_lda_london(self):
         # ReSpect 5.2.0-beta.13, mdks/svwn5, RMB with London orbitals;

@@ -17,9 +17,9 @@
 '''
 Dirac-Kohn-Sham NMR shielding for closed shells. EXPERIMENTAL.
 
-LDA, GGA and global hybrid functionals; restricted kinetic balance (RKB)
-or restricted magnetic balance (RMB), with a common gauge origin or
-London orbitals.
+LDA, GGA and meta-GGA functionals with global or range-separated exact
+exchange; restricted kinetic balance (RKB) or restricted magnetic balance
+(RMB), with a common gauge origin or London orbitals.
 
 For a closed-shell (time-reversal symmetric) reference and a magnetic
 perturbation
@@ -51,6 +51,27 @@ add two exchange-correlation terms to the first-order Fock matrix:
 the second being the kernel acting on the spin density that the basis
 derivatives create from the unperturbed density matrix.
 
+Meta-GGA functionals depend on tau = 1/2 sum_p |d_p psi|^2 (large and
+small components), which is not gauge invariant in a magnetic field. The
+attribute tau_gauge selects the generalization:
+
+    'dobson'  tau(pi) - |j(pi)|^2 / 2n  with pi = p + A and the current
+              density j(pi) = Re psi^+ pi psi, which adds the response of
+              the current density (default),
+    'ms'      tau(pi) = 1/2 sum_p |pi_p psi|^2 (Maximoff and Scuseria),
+    'none'    the field-free tau. Depends on the gauge; for tests only.
+
+A is the vector potential of the external field only. Its derivatives
+enter through D_p Phi^(b) = d_p Phi^(b) + i A_p^(b) Phi. For the total
+density, tau(pi) - |j(pi)|^2/2n = tau - |j_p|^2/2n with the canonical
+(paramagnetic) current j_p: no vector potential is left, neither that of
+the field nor that of the nuclear moments, and 'dobson' needs only the
+kernel -(v_tau/n) j_p.j_p. With 'ms' the vector potential of the nuclear
+moments in tau is left out, as in the non-relativistic implementations.
+In both cases the tau of the spin density is 1/2 (pi psi)^+ Omega (pi psi)
+with the external A and no current correction; with spin-orbit coupling it
+contains A.j_s, j_s the spin current of the ground state.
+
 The spin density is m_i = psi^+ beta Sigma_i psi by default, as in
 PySCF's DKS ground state. spin_density='sigma' uses psi^+ Sigma_i psi,
 the default of DIRAC. The two differ in the sign of the small-component
@@ -66,6 +87,7 @@ from pyscf.dft.numint import _dot_ao_ao
 from pyscf.prop.nmr import dhf as dhf_nmr
 
 SPIN_DENSITIES = ('betasigma', 'sigma')
+TAU_GAUGES = ('dobson', 'ms', 'none')
 
 
 def _spin_sign(spin_density):
@@ -74,20 +96,29 @@ def _spin_sign(spin_density):
     return -1 if spin_density == 'betasigma' else 1
 
 
+def _check_tau_gauge(tau_gauge):
+    if tau_gauge not in TAU_GAUGES:
+        raise ValueError("tau_gauge must be 'dobson', 'ms' or 'none'")
+
+
 def _xc_type(mf):
-    '''LDA, GGA or HF. Everything else is rejected.'''
+    '''Type of the semilocal part (LDA, GGA, MGGA or HF), the fraction hyb of
+    full-range exact exchange and, for range-separated hybrids,
+    lr_exchange = (factor, omega) of the long-range exchange with the
+    operator erf(omega r12)/r12, else None. The exchange matrix is
+    hyb K + factor K_lr, as in the ground state (pyscf.dft.gks.get_veff).
+    Everything else is rejected.'''
     ni = mf._numint
     if mf.do_nlc():
         raise NotImplementedError('DKS shielding with a nonlocal correlation functional')
     omega, alpha, hyb = ni.rsh_and_hybrid_coeff(mf.xc, spin=mf.mol.spin)
-    if abs(omega) > 1e-10:
-        raise NotImplementedError('DKS shielding with a range-separated functional')
+    lr_exchange = None
+    if abs(omega) > 1e-10 and abs(alpha - hyb) > 1e-10:
+        lr_exchange = (alpha - hyb, omega)
     xctype = ni._xc_type(mf.xc)
-    if xctype == 'MGGA':
-        raise NotImplementedError('DKS shielding with a meta-GGA functional')
-    if xctype not in ('LDA', 'GGA', 'HF'):
+    if xctype not in ('LDA', 'GGA', 'MGGA', 'HF'):
         raise NotImplementedError('DKS shielding with functional %s' % mf.xc)
-    return xctype, hyb
+    return xctype, hyb, lr_exchange
 
 
 def _check_method(mf):
@@ -101,16 +132,16 @@ def closed_shell_kernel(ni, mol, grids, xc_code, dm0, max_memory=2000,
                         with_vxc=False):
     '''Triplet kernel d^2 e_xc / ds^2 at zero spin density on the grid.
 
-    Returns an array of shape (nvar, nvar, ngrids), nvar = 1 (LDA) or 4
-    (GGA; value and gradient of the spin density), or None if the
-    functional has no semilocal part.
+    Returns an array of shape (nvar, nvar, ngrids), nvar = 1 (LDA), 4
+    (GGA; value and gradient of the spin density) or 5 (meta-GGA; plus
+    its tau), or None if the functional has no semilocal part.
     '''
     xctype = ni._xc_type(xc_code)
     if xctype == 'HF':
         return (None, None) if with_vxc else None
-    if xctype not in ('LDA', 'GGA'):
+    if xctype not in ('LDA', 'GGA', 'MGGA'):
         raise NotImplementedError('closed-shell kernel for %s' % xctype)
-    ao_deriv = 1 if xctype == 'GGA' else 0
+    ao_deriv = 0 if xctype == 'LDA' else 1
     make_rho, nset, nao = ni._gen_rho_evaluator(mol, dm0, hermi=1)
     rho = []
     for ao, mask, weight, coords \
@@ -125,7 +156,7 @@ def closed_shell_kernel(ni, mol, grids, xc_code, dm0, max_memory=2000,
     # (up, down) -> (total, spin); keep the spin-spin block.
     kern = numpy.array(xc_deriv.ud2ts(fxc)[1,:,1,:], order='C')
     if with_vxc:
-        # d e_xc / d(n, grad n), shape (nvar, ngrids)
+        # d e_xc / d(n, grad n, tau), shape (nvar, ngrids)
         return numpy.array(xc_deriv.ud2ts(vxc)[0], order='C'), kern
     return kern
 
@@ -148,6 +179,8 @@ def kernel_response(ni, mol, grids, xc_code, kern, dms,
     # time-even matrix to the time-odd kernel matrix. hermi=0 is complete.
     if xctype == 'LDA':
         fmat, ao_deriv, hermi = r_numint._mcol_lda_vxc_mat, 0, 1
+    elif xctype == 'MGGA':
+        fmat, ao_deriv, hermi = r_numint._mcol_mgga_vxc_mat, 1, 0
     else:
         fmat, ao_deriv, hermi = r_numint._mcol_gga_vxc_mat, 1, 0
     c1 = .5 / lib.param.LIGHT_SPEED
@@ -182,6 +215,56 @@ def kernel_response(ni, mol, grids, xc_code, kern, dms,
     vmat[:,:n2c,:n2c] = matll
     vmat[:,n2c:,n2c:] = matss * c1**2
     return vmat
+
+
+def current_kernel(ni, mol, grids, xc_code, dm0, vxc, max_memory=2000):
+    '''-v_tau/n on the grid: second derivative of the exchange-correlation
+    energy with respect to the current density, from tau - |j|^2/2n.'''
+    n = ni.get_rho(mol, dm0, grids, max_memory)
+    out = numpy.zeros_like(n)
+    ok = n > 1e-12
+    out[ok] = -vxc[4,ok] / n[ok]
+    return out
+
+
+def _current(bra, ket, dm):
+    '''Im sum_kl dm_lk bra_k^+ (d_p ket_l), p = x, y, z.'''
+    bra0 = bra[:,0] @ dm.conj().T
+    return numpy.array([numpy.einsum('sgk,sgk->g', bra0.conj(), ket[:,p]).imag
+                        for p in range(1, 4)])
+
+
+def _current_mat(mol, ao, a, mask, shls_slice, ao_loc):
+    '''int a.j(Phi_k, Phi_l) without the Hermitian conjugate; a includes
+    the weights.'''
+    mat = 0
+    for s in (0, 1):
+        ket = numpy.einsum('pgk,pg->gk', ao[s,1:4], -.5j*a)
+        mat = mat + _dot(mol, ao[s,0], ket, mask, shls_slice, ao_loc)
+    return mat
+
+
+def current_response(ni, mol, grids, kcur, dms, max_memory=2000):
+    '''Matrices of int kcur j[dm].j_kl for Hermitian density matrices.'''
+    dms = numpy.asarray(dms)
+    dms = dms.reshape(-1, *dms.shape[-2:])
+    n2c = mol.nao_2c()
+    c1 = .5 / lib.param.LIGHT_SPEED
+    shls_slice = (0, mol.nbas)
+    ao_loc = mol.ao_loc_2c()
+    vmat = numpy.zeros((len(dms), n2c*2, n2c*2), dtype=numpy.complex128)
+    p1 = 0
+    for ao, mask, weight, coords \
+            in ni.block_loop(mol, grids, n2c*2, 1, max_memory, with_s=True):
+        p0, p1 = p1, p1 + weight.size
+        for i, dm in enumerate(dms):
+            j = _current(ao[:2], ao[:2], dm[:n2c,:n2c])
+            j += _current(ao[2:], ao[2:], dm[n2c:,n2c:]) * c1**2
+            a = j * kcur[p0:p1] * weight
+            vmat[i,:n2c,:n2c] += _current_mat(mol, ao[:2], a, mask, shls_slice, ao_loc)
+            vmat[i,n2c:,n2c:] += _current_mat(mol, ao[2:], a, mask, shls_slice,
+                                              ao_loc) * c1**2
+    return vmat + vmat.conj().transpose(0, 2, 1)
 
 
 _EPS = numpy.zeros((3, 3, 3))
@@ -263,7 +346,8 @@ def _pair_mat(mol, bra, ket, w, mask, shls_slice, ao_loc):
     """Matrix of sum_p w[:,p] d_p (bra^+ O ket), O = (1, sigma).
 
     bra, ket: (2, ngrids, n) with w (4, 1, ngrids), or with gradients
-    (2, 4, ngrids, n) and w (4, 4, ngrids).
+    (2, 4, ngrids, n) and w (4, 4, ngrids). w (4, 5, ngrids) adds
+    1/2 w[:,4] sum_p (d_p bra)^+ O (d_p ket).
     """
     if bra.ndim == 3:
         return _pair_mat0(mol, bra, ket, w[:,0], mask, shls_slice, ao_loc)
@@ -271,6 +355,8 @@ def _pair_mat(mol, bra, ket, w, mask, shls_slice, ao_loc):
     for p in range(1, 4):
         mat += _pair_mat0(mol, bra[:,p], ket[:,0], w[:,p], mask, shls_slice, ao_loc)
         mat += _pair_mat0(mol, bra[:,0], ket[:,p], w[:,p], mask, shls_slice, ao_loc)
+        if w.shape[1] == 5:
+            mat += _pair_mat0(mol, bra[:,p], ket[:,p], .5*w[:,4], mask, shls_slice, ao_loc)
     return mat
 
 
@@ -282,18 +368,22 @@ def _pair_rho0(bra, c):
     return numpy.array([raa + rbb, rba + rab, (rba - rab) * 1j, raa - rbb])
 
 
-def _pair_rho(bra, ket, dm):
+def _pair_rho(bra, ket, dm, with_tau=False):
     """(n, m_x, m_y, m_z) and gradients of sum_kl dm_lk bra_k^+ O ket_l.
 
     Returns (4, 1, ngrids) or, with gradients, (4, 4, ngrids), complex.
+    with_tau appends 1/2 sum_p (d_p bra)^+ O (d_p ket).
     """
     if bra.ndim == 3:
         return _pair_rho0(bra, ket @ dm)[:,None]
     c = ket @ dm
-    rho = numpy.empty((4, 4, bra.shape[-2]), dtype=numpy.complex128)
+    rho = numpy.zeros((4, 5 if with_tau else 4, bra.shape[-2]),
+                      dtype=numpy.complex128)
     rho[:,0] = _pair_rho0(bra[:,0], c[:,0])
     for p in range(1, 4):
         rho[:,p] = _pair_rho0(bra[:,p], c[:,0]) + _pair_rho0(bra[:,0], c[:,p])
+        if with_tau:
+            rho[:,4] += .5 * _pair_rho0(bra[:,p], c[:,p])
     return rho
 
 
@@ -314,18 +404,27 @@ def _explicit_blksize(grids, n2c, ncomp, max_memory):
 
 def explicit_xc_matrices(ni, mol, grids, xctype, vxc, kern, dm0, mb='RMB',
                          gauge_orig=None, spin_density='betasigma',
-                         max_memory=2000, return_density=False):
-    """Exchange-correlation terms of the field-dependent basis.
+                         max_memory=2000, return_density=False,
+                         tau_gauge='dobson', kcur=None):
+    """Exchange-correlation terms of the field-dependent basis and of the
+    vector potential in tau.
 
-    vxc (nvar, ngrids) is d e_xc/d(n, grad n) and kern (nvar, nvar, ngrids)
-    the triplet kernel of the reference. Returns V^pot + V^ker for the
-    three field directions, shape (3, n4c, n4c).
+    vxc (nvar, ngrids) is d e_xc/d(n, grad n, tau) and kern (nvar, nvar,
+    ngrids) the triplet kernel of the reference; kcur is the kernel of the
+    current density (current_kernel), needed for tau_gauge 'dobson'.
+    Returns V^pot + V^ker for the three field directions, shape
+    (3, n4c, n4c).
     """
     sgn = _spin_sign(spin_density)
     n2c = mol.nao_2c()
     n4c = n2c * 2
     c1 = .5 / lib.param.LIGHT_SPEED
-    ao_deriv = 1 if xctype == 'GGA' else 0
+    ao_deriv = 0 if xctype == 'LDA' else 1
+    mgga = xctype == 'MGGA'
+    if mgga:
+        _check_tau_gauge(tau_gauge)
+        if tau_gauge == 'dobson' and kcur is None:
+            raise ValueError('tau_gauge dobson needs the kernel of the current density')
     shls_slice = (0, mol.nbas)
     ao_loc = mol.ao_loc_2c()
     dmll = numpy.array(dm0[:n2c,:n2c], order='C')
@@ -338,12 +437,21 @@ def explicit_xc_matrices(ni, mol, grids, xctype, vxc, kern, dm0, mb='RMB',
     p1 = 0
     # block_loop sizes its blocks for the basis spinors alone; the field
     # derivatives need several times that
-    blksize = _explicit_blksize(grids, n2c, 4 if xctype == 'GGA' else 1, max_memory)
+    blksize = _explicit_blksize(grids, n2c, 1 if xctype == 'LDA' else 4, max_memory)
     for ao, mask, weight, coords \
             in ni.block_loop(mol, grids, n2c, ao_deriv, max_memory,
                              blksize=blksize, with_s=True):
         p0, p1 = p1, p1 + weight.size
         ao1 = field_derivative_ao(mol, ao, coords, mb, gauge_orig)
+        if mgga and tau_gauge != 'none':
+            # Gradients d_p + i A_p, A = (e_b x (r - G))/2. The phase of
+            # London orbitals belongs to the gauge origin G = 0. Real
+            # n and m keep their gradients.
+            r = coords if gauge_orig is None else coords - numpy.asarray(gauge_orig, dtype=float)
+            for b in range(3):
+                a = .5 * numpy.cross(numpy.eye(3)[b], r)
+                for p in range(3):
+                    ao1[b,:,1+p] += 1j * a[:,p,None] * ao[:,0]
         nvar = kern.shape[0]
         w = numpy.zeros((4, nvar, weight.size))
         w[0] = vxc[:,p0:p1] * weight
@@ -351,8 +459,8 @@ def explicit_xc_matrices(ni, mol, grids, xctype, vxc, kern, dm0, mb='RMB',
         for b in range(3):
             xll[b] += _pair_mat(mol, ao[:2], ao1[b,:2], w, mask, shls_slice, ao_loc)
             xss[b] += _pair_mat(mol, ao[2:], ao1[b,2:], w, mask, shls_slice, ao_loc)
-            rl = 2 * _pair_rho(ao[:2], ao1[b,:2], dmll).real
-            rs = 2 * _pair_rho(ao[2:], ao1[b,2:], dmss).real * c1**2
+            rl = 2 * _pair_rho(ao[:2], ao1[b,:2], dmll, mgga).real
+            rs = 2 * _pair_rho(ao[2:], ao1[b,2:], dmss, mgga).real * c1**2
             if return_density:
                 density.append((b, rl[0] + rs[0], rl[1:4] + sgn * rs[1:4]))
             m = rl[1:4] + sgn * rs[1:4]
@@ -361,6 +469,13 @@ def explicit_xc_matrices(ni, mol, grids, xctype, vxc, kern, dm0, mb='RMB',
             kll[b] += _pair_mat(mol, ao[:2], ao[:2], wk, mask, shls_slice, ao_loc)
             wk[1:4] *= sgn
             kss[b] += _pair_mat(mol, ao[2:], ao[2:], wk, mask, shls_slice, ao_loc)
+            if mgga and tau_gauge == 'dobson':
+                j = _current(ao[:2], ao1[b,:2], dmll) + _current(ao1[b,:2], ao[:2], dmll)
+                j += (_current(ao[2:], ao1[b,2:], dmss) +
+                      _current(ao1[b,2:], ao[2:], dmss)) * c1**2
+                a = j * kcur[p0:p1] * weight
+                xll[b] += _current_mat(mol, ao[:2], a, mask, shls_slice, ao_loc)
+                xss[b] += _current_mat(mol, ao[2:], a, mask, shls_slice, ao_loc)
     vmat = numpy.zeros((3, n4c, n4c), dtype=numpy.complex128)
     vmat[:,:n2c,:n2c] = xll + xll.conj().transpose(0, 2, 1) + kll
     vmat[:,n2c:,n2c:] = (xss + xss.conj().transpose(0, 2, 1) + kss) * c1**2
@@ -381,31 +496,39 @@ def get_fock(nmrobj, dm0=None, gauge_orig=None):
     log = logger.Logger(nmrobj.stdout, nmrobj.verbose)
     t0 = (logger.process_clock(), logger.perf_counter())
     mb = dhf_nmr._balance(nmrobj.mb)
-    xctype, hyb = _xc_type(mf)
+    xctype, hyb, lr_exchange = _xc_type(mf)
     if mb == 'RMB':
-        h1 = dhf_nmr.make_h10rmb(mol, dm0, gauge_orig, verbose=log, hyb=hyb)
+        h1 = dhf_nmr.make_h10rmb(mol, dm0, gauge_orig, verbose=log, hyb=hyb,
+                                 lr_exchange=lr_exchange)
     else:
         h1 = dhf_nmr.make_h10rkb(mol, dm0, gauge_orig, verbose=log)
     if gauge_orig is None:
-        h1 += dhf_nmr.make_h10giao(mol, dm0, verbose=log, hyb=hyb)
+        h1 += dhf_nmr.make_h10giao(mol, dm0, verbose=log, hyb=hyb,
+                                   lr_exchange=lr_exchange)
     t0 = log.timer('first-order Fock matrix without XC', *t0)
-    if xctype != 'HF' and (mb == 'RMB' or gauge_orig is None):
+    if xctype != 'HF' and (mb == 'RMB' or gauge_orig is None or
+                           (xctype == 'MGGA' and nmrobj.tau_gauge != 'none')):
         if mf.grids.coords is None:
             mf.grids.build(with_non0tab=True)
         max_memory = max(2000, mf.max_memory * .8 - lib.current_memory()[0])
         vxc, kern = closed_shell_kernel(mf._numint, mol, mf.grids, mf.xc, dm0,
                                         max_memory, with_vxc=True)
+        kcur = None
+        if xctype == 'MGGA' and nmrobj.tau_gauge == 'dobson':
+            kcur = current_kernel(mf._numint, mol, mf.grids, mf.xc, dm0, vxc, max_memory)
         h1 += explicit_xc_matrices(mf._numint, mol, mf.grids, xctype, vxc,
                                    kern, dm0, mb, gauge_orig,
-                                   nmrobj.spin_density, max_memory)
+                                   nmrobj.spin_density, max_memory,
+                                   tau_gauge=nmrobj.tau_gauge, kcur=kcur)
         log.timer('XC terms of the field-dependent basis', *t0)
     if nmrobj.chkfile:
         lib.chkfile.dump(nmrobj.chkfile, 'nmr/h1', h1)
     return h1
 
 
-def gen_vind(mf, mo_coeff, mo_occ, spin_density='betasigma'):
-    '''Induced potential: triplet kernel plus scaled exact exchange.
+def gen_vind(mf, mo_coeff, mo_occ, spin_density='betasigma', tau_gauge='dobson'):
+    '''Induced potential: triplet kernel plus scaled exact exchange, and
+    for meta-GGA functionals the kernel of the current density.
 
     The Coulomb term is left out: the first-order charge density of a
     closed shell in a magnetic field is zero.
@@ -414,7 +537,8 @@ def gen_vind(mf, mo_coeff, mo_occ, spin_density='betasigma'):
     _spin_sign(spin_density)
     mol = mf.mol
     ni = mf._numint
-    xctype, hyb = _xc_type(mf)
+    _check_tau_gauge(tau_gauge)
+    xctype, hyb, lr_exchange = _xc_type(mf)
     if mf.grids.coords is None:
         mf.grids.build(with_non0tab=True)
     orbo = mo_coeff[:,mo_occ > 0]
@@ -422,7 +546,11 @@ def gen_vind(mf, mo_coeff, mo_occ, spin_density='betasigma'):
     nocc = orbo.shape[1]
     dm0 = (orbo * mo_occ[mo_occ > 0]) @ orbo.conj().T
     max_memory = max(2000, mf.max_memory * .8 - lib.current_memory()[0])
-    kern = closed_shell_kernel(ni, mol, mf.grids, mf.xc, dm0, max_memory)
+    vxc, kern = closed_shell_kernel(ni, mol, mf.grids, mf.xc, dm0, max_memory,
+                                    with_vxc=True)
+    kcur = None
+    if xctype == 'MGGA' and tau_gauge == 'dobson':
+        kcur = current_kernel(ni, mol, mf.grids, mf.xc, dm0, vxc, max_memory)
 
     def vind(mo1):
         dm1 = lib.einsum('pa,xai,qi->xpq', mo_coeff, mo1.reshape(-1, nmo, nocc),
@@ -430,8 +558,13 @@ def gen_vind(mf, mo_coeff, mo_occ, spin_density='betasigma'):
         dm1 = dm1 + dm1.conj().transpose(0, 2, 1)
         v1 = kernel_response(ni, mol, mf.grids, mf.xc, kern, dm1,
                              spin_density, max_memory)
+        if kcur is not None:
+            v1 += current_response(ni, mol, mf.grids, kcur, dm1, max_memory)
         if abs(hyb) > 1e-10:
             v1 -= hyb * mf.get_k(mol, dm1, hermi=1)
+        if lr_exchange is not None:
+            v1 -= lr_exchange[0] * mf.get_k(mol, dm1, hermi=1,
+                                            omega=lr_exchange[1])
         return lib.einsum('pa,xpq,qi->xai', mo_coeff.conj(), v1, orbo).ravel()
     return vind
 
@@ -442,21 +575,24 @@ class NMR(dhf_nmr.NMR):
     def __init__(self, scf_method):
         dhf_nmr.NMR.__init__(self, scf_method)
         self.spin_density = 'betasigma'
-        self._keys = self._keys.union(['spin_density'])
+        self.tau_gauge = 'dobson'
+        self._keys = self._keys.union(['spin_density', 'tau_gauge'])
 
     def dump_flags(self, verbose=None):
         dhf_nmr.NMR.dump_flags(self, verbose)
         logger.info(self, 'spin density = %s', self.spin_density)
+        logger.info(self, 'gauge treatment of tau (meta-GGA) = %s', self.tau_gauge)
         return self
 
     def _check_method(self, mf):
         _check_method(mf)
         _spin_sign(self.spin_density)
+        _check_tau_gauge(self.tau_gauge)
 
     make_h10 = get_fock = get_fock
 
     def gen_vind(self, mf, mo_coeff, mo_occ):
-        return gen_vind(mf, mo_coeff, mo_occ, self.spin_density)
+        return gen_vind(mf, mo_coeff, mo_occ, self.spin_density, self.tau_gauge)
 
 
 dks_scf.DKS.NMR = lib.class_as_method(NMR)
