@@ -61,11 +61,16 @@ attribute tau_gauge selects the generalization:
     'ms'      tau(pi) = 1/2 sum_p |pi_p psi|^2 (Maximoff and Scuseria),
     'none'    the field-free tau. Depends on the gauge; for tests only.
 
-A is the vector potential of the external field. Its derivatives enter
-through D_p Phi^(b) = d_p Phi^(b) + i A_p^(b) Phi. The vector potential of
-the nuclear moments is left out of tau. For the total density this is
-exact with 'dobson', where A cancels; the spin density of tau keeps a
-term of the order of the spin-orbit coupling squared, which is neglected.
+A is the vector potential of the external field only. Its derivatives
+enter through D_p Phi^(b) = d_p Phi^(b) + i A_p^(b) Phi. For the total
+density, tau(pi) - |j(pi)|^2/2n = tau - |j_p|^2/2n with the canonical
+(paramagnetic) current j_p: no vector potential is left, neither that of
+the field nor that of the nuclear moments, and 'dobson' needs only the
+kernel -(v_tau/n) j_p.j_p. With 'ms' the vector potential of the nuclear
+moments in tau is left out, as in the non-relativistic implementations.
+In both cases the tau of the spin density is 1/2 (pi psi)^+ Omega (pi psi)
+with the external A and no current correction; with spin-orbit coupling it
+contains A.j_s, j_s the spin current of the ground state.
 
 The spin density is m_i = psi^+ beta Sigma_i psi by default, as in
 PySCF's DKS ground state. spin_density='sigma' uses psi^+ Sigma_i psi,

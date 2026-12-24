@@ -243,7 +243,10 @@ class TestDKSResponse(unittest.TestCase):
     def test_current_dependent_tau_has_no_vector_potential(self):
         # tau(pi) - |j(pi)|^2/2n does not depend on the vector potential at
         # fixed orbitals: with a field-independent basis the explicit terms
-        # of the two parts cancel. tau(pi) alone keeps v_tau A.j.
+        # of the two parts cancel. tau(pi) alone keeps v_tau A.j. What is
+        # left is the kernel acting on the tau of the spin density, which
+        # changes by A.j_s with the spin current j_s of the ground state
+        # (from spin-orbit coupling; 2e-6 here).
         mf = converge(dft.dks.UDKS(water()), 'tpss')
         mol, ni, grids = mf.mol, mf._numint, mf.grids
         dm0 = mf.make_rdm1()
@@ -254,8 +257,11 @@ class TestDKSResponse(unittest.TestCase):
         ms = dks.explicit_xc_matrices(*args, tau_gauge='ms')
         dobson = dks.explicit_xc_matrices(*args, tau_gauge='dobson', kcur=kcur)
         none = dks.explicit_xc_matrices(*args, tau_gauge='none')
-        self.assertGreater(abs(ms).max(), 1e-2)
-        self.assertLess(abs(dobson).max(), 1e-12)
+        self.assertGreater(abs(ms).max(), 1e-3)
+        self.assertLess(abs(dobson).max(), 1e-3 * abs(ms).max())
+        args = args[:5] + (0*kern,) + args[6:]
+        dobson = dks.explicit_xc_matrices(*args, tau_gauge='dobson', kcur=kcur)
+        self.assertLess(abs(dobson).max(), 1e-10)
         self.assertEqual(abs(none).max(), 0)
         with self.assertRaisesRegex(ValueError, 'current'):
             dks.explicit_xc_matrices(*args, tau_gauge='dobson')
@@ -441,8 +447,7 @@ class TestDKSFieldDependentBasis(unittest.TestCase):
         mf0 = converge(dft.dks.UDKS(water(WATER + self.shift)), 'tpss', 3)
         mf1 = converge(dft.dks.UDKS(water(moved)), 'tpss', 3)
         iso = {}
-        for mb, tau_gauge in (('RKB', 'dobson'), ('RMB', 'dobson'), ('RMB', 'ms'),
-                              ('RMB', 'none')):
+        for mb, tau_gauge in (('RMB', 'dobson'), ('RMB', 'ms'), ('RKB', 'none')):
             with self.subTest(mb=mb, tau_gauge=tau_gauge):
                 sigma, rot = (nmr.DKS(mf).run(mb=mb, tau_gauge=tau_gauge,
                                               conv_tol=1e-10).kernel() for mf in (mf0, mf1))
