@@ -102,6 +102,31 @@ class TestDKSResponse(unittest.TestCase):
                     if i != j:
                         self.assertLess(abs(ref[i,:,j,:][...,sel]).max(), 1e-9*scale)
 
+    def test_kernel_matrix_is_time_odd(self):
+        # The matrix of a spin potential is sum_k sigma_k M_k with M_k real
+        # and symmetric. PySCF's hermi=1 GGA routine adds an imaginary part.
+        mol = self.lda.mol
+        ni = self.lda._numint
+        n4c = 2 * mol.nao_2c()
+        dm = np.random.RandomState(3).rand(2, n4c, n4c)
+        dm = dm[0] + 1j*dm[1]
+        dm = dm + dm.conj().T
+        u = np.vstack(mol.sph2spinor_coeff())
+        n = mol.nao
+        for xc in ('lda,vwn', 'pbe'):
+            kern = dks.closed_shell_kernel(ni, mol, self.lda.grids, xc,
+                                           self.lda.make_rdm1())
+            v = dks.kernel_response(ni, mol, self.lda.grids, xc, kern, dm)[0]
+            v = v[:n4c//2,:n4c//2]
+            v = (u @ v @ u.conj().T).reshape(2, n, 2, n)
+            aa, ab, ba, bb = v[0,:,0], v[0,:,1], v[1,:,0], v[1,:,1]
+            scale = abs(v).max()
+            self.assertGreater(scale, 1e-3)
+            self.assertLess(abs(aa + bb).max(), 1e-12*scale)
+            for m in ((ab + ba)/2, 1j*(ab - ba)/2, (aa - bb)/2):
+                self.assertLess(abs(m.imag).max(), 1e-12*scale)
+                self.assertLess(abs(m - m.T).max(), 1e-12*scale)
+
     def test_guards(self):
         mol = self.lda.mol
         with self.assertRaisesRegex(NotImplementedError, 'DKS'):
