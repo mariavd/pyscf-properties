@@ -38,7 +38,8 @@ of the energy in the field-dependent basis, and g, the hyperfine tensors and
 the shieldings do not depend on where the molecule is. Two things differ
 from a closed shell there: the zero-field density carries a current, so the
 London phases give it a first-order charge density with a Coulomb potential
-(giao_density_coulomb); and the component of the response along the spin
+(giao_density_coulomb, and rmb_coulomb_correction for the magnetic balance);
+and the component of the response along the spin
 rotations, which the equations leave open, is set to zero in the gauge with
 the origin at the centre of nuclear charge. Moving that reference point by
 1 bohr changes sigma_orb of N in NH2 by 0.002 ppm (STO-3G): a determinant
@@ -168,6 +169,46 @@ def giao_density_coulomb(mol, dm):
     return vj
 
 
+def rmb_coulomb_correction(mol, dm, key='giao'):
+    '''What the Coulomb part of dhf._call_rmb_vhf1 lacks for a density
+    matrix that is not symmetric under time reversal (zero for a closed
+    shell). Two terms: the Coulomb matrix of the first-order charge density
+    of the magnetic balance, sum_ij D_ji (d ij|kl), is Hermitian for the
+    time-odd part of D, where the closed-shell code fills it as
+    anti-Hermitian so that it cancels; and the potential of the zero-field
+    density on the derivative pair must come from the time-even part of D
+    only, since the time-odd part has no charge density.'''
+    from pyscf.scf import _vhf
+    from pyscf.scf.dhf import time_reversal_matrix
+    c1 = .5 / lib.param.LIGHT_SPEED
+    n2c = dm.shape[0] // 2
+    tdm = time_reversal_matrix(mol, dm)
+    even, odd = (dm + tdm) * .5, (dm - tdm) * .5
+    arg = (3, mol._atm, mol._bas, mol._env)
+
+    def coulomb(d_density, d_potential, hermi):
+        # d_density: contracted with the derivative pair ('ji->s2kl');
+        # d_potential: contracted with the other pair ('lk->s1ij')
+        vj = numpy.zeros((3,n2c*2,n2c*2), dtype=numpy.complex128)
+        vx = _vhf.rdirect_bindm('int2e_'+key+'_sa10sp1spsp2_spinor', 's2kl',
+                                ('ji->s2kl', 'lk->s1ij'),
+                                (d_density[n2c:,n2c:].copy(), d_potential[n2c:,n2c:].copy()),
+                                *arg) * c1**4
+        for i in range(3):
+            vx[0,i] = lib.hermi_triu(vx[0,i], hermi)
+        vj[:,n2c:,n2c:] = vx[0] + vx[1]
+        vx = _vhf.rdirect_bindm('int2e_'+key+'_sa10sp1_spinor', 's2kl',
+                                ('lk->s1ij', 'ji->s2kl'),
+                                (d_potential[:n2c,:n2c].copy(), d_density[n2c:,n2c:].copy()),
+                                *arg) * c1**2
+        for i in range(3):
+            vx[1,i] = lib.hermi_triu(vx[1,i], hermi)
+        vj[:,n2c:,n2c:] += vx[0]
+        vj[:,:n2c,:n2c] += vx[1]
+        return vj + vj.conj().transpose(0, 2, 1)
+    return coulomb(odd, even, 1) - coulomb(dm, dm, 2)
+
+
 def nuclear_charge_centre(mol):
     z = mol.atom_charges()
     return numpy.einsum('i,ix->x', z, mol.atom_coords()) / z.sum()
@@ -237,6 +278,12 @@ class _Response(dhf_nmr.NMR):
         h1 = dhf_nmr.get_fock(self, dm0, gauge_orig)
         if gauge_orig is None:
             h1 = h1 + giao_density_coulomb(self.mol, dm0)
+        if dhf_nmr._balance(self.mb) == 'RMB':
+            if gauge_orig is None:
+                h1 = h1 + rmb_coulomb_correction(self.mol, dm0, 'giao')
+            else:
+                with self.mol.with_common_origin(gauge_orig):
+                    h1 = h1 + rmb_coulomb_correction(self.mol, dm0, 'cg')
         return h1
 
     def energy_derivative(self):

@@ -36,7 +36,7 @@ class TestOpenShellDHF(unittest.TestCase):
         g = self.obj.g
         self.assertLess(abs(g - np.diag(np.diag(g))).max(), 1e-6)
         shift = (np.diag(g) - 2) * 1e6
-        self.assertTrue(np.allclose(shift, [-450.99, 4060.28, 358.18], atol=.05))
+        self.assertTrue(np.allclose(shift, [-148.51, 4320.39, 615.82], atol=.05))
 
     def test_linear_in_the_direction(self):
         # a fourth determinant: its magnetisation, Zeeman and hyperfine
@@ -99,8 +99,8 @@ class TestOpenShellDHF(unittest.TestCase):
         ref = -.75 / (6 * kt) * nist.ALPHA**2 * 1e6 * np.einsum(
             'bu,kuv->kbv', self.obj.g, self.obj.hfc_reduced)
         self.assertLess(abs(ref - self.obj.sigma_curie).max(), 1e-8)
-        self.assertAlmostEqual(np.trace(self.obj.sigma_curie[0]) / 3, -20834.28, 1)
-        self.assertAlmostEqual(np.trace(self.obj.sigma_curie[1]) / 3, 2959.20, 1)
+        self.assertAlmostEqual(np.trace(self.obj.sigma_curie[0]) / 3, -20837.31, 1)
+        self.assertAlmostEqual(np.trace(self.obj.sigma_curie[1]) / 3, 2959.61, 1)
 
     def test_nonrelativistic_limit(self):
         # with 16 c the orbital part is the unrestricted Hartree-Fock shielding
@@ -180,9 +180,29 @@ class TestOpenShellDHF(unittest.TestCase):
         he = gto.M(atom='Li 0 0 0; H 0.3 0.4 1.5', basis='sto-3g', verbose=0)
         mf = scf.DHF(he).run(conv_tol=1e-12)
         self.assertLess(abs(dhf_ku.giao_density_coulomb(he, mf.make_rdm1())).max(), 1e-10)
+        self.assertLess(abs(dhf_ku.rmb_coulomb_correction(he, mf.make_rdm1())).max(), 1e-10)
         s01 = dhf_ku.ket_derivative_overlap(self.mol)
         s10 = dhf_nmr.make_s10(self.mol, None, 'RMB')
         self.assertLess(abs(s01 + s01.conj().transpose(0, 2, 1) - s10).max(), 1e-12)
+
+    def test_one_electron_atom(self):
+        # g of a hydrogen-like ion is 2 (1 + 2 sqrt(1 - Z^2 alpha^2)) / 3
+        # (Breit), and the Coulomb and exchange terms of the field-dependent
+        # basis must cancel: this needs rmb_coulomb_correction. Away from
+        # the origin, so that the London phases matter.
+        basis = {'N': [[0, [0.98 * 2.2**k, 1.0]] for k in range(20)]}
+        mol = gto.M(atom='N 0.3 -0.2 0.5', basis=basis, charge=6, spin=1, verbose=0)
+        exact = 2 * (1 + 2 * np.sqrt(1 - (7 / lib.param.LIGHT_SPEED)**2)) / 3
+        cut = {'remove_overlap_zero_eigenvalue': False} \
+            if hasattr(scf.hf, 'remove_overlap_zero_eigenvalue') else {}
+        with lib.temporary_env(scf.hf, **cut):
+            for mb in ('RMB', 'RKB'):
+                obj = dhf_ku.PNMR(mol)
+                obj.verbose = 0
+                obj.mb = mb
+                obj.axes = 'lab'
+                obj.zero_field()
+                self.assertLess(abs(obj.g - exact * np.eye(3)).max(), 1e-8)
 
     def test_density_response(self):
         dm1, w = self.obj.density_response()
