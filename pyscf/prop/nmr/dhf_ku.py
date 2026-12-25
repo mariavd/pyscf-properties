@@ -32,6 +32,19 @@ direction that exerts no torque on it (close to its magnetisation), with the
 two spin-rotation modes removed from the response equations, and sigma_orb
 follows from the three results by linearity in the field.
 
+The determinants are magnetised along the principal axes of g g^T, so that
+the tensors turn with the molecule. With London orbitals g is the derivative
+of the energy in the field-dependent basis, and g, the hyperfine tensors and
+the shieldings do not depend on where the molecule is. Two things differ
+from a closed shell there: the zero-field density carries a current, so the
+London phases give it a first-order charge density with a Coulomb potential
+(giao_density_coulomb); and the component of the response along the spin
+rotations, which the equations leave open, is set to zero in the gauge with
+the origin at the centre of nuclear charge. Moving that reference point by
+1 bohr changes sigma_orb of N in NH2 by 0.002 ppm (STO-3G): a determinant
+is a state of an effective spin only up to terms of second order in the
+spin-orbit coupling.
+
 Limits: Hartree-Fock only; one Kramers-unrestricted determinant per
 direction (no orbital degeneracy); the zero-field splitting of S > 1/2 is
 neglected in the thermal average; Dirac-Coulomb with (SS|SS).
@@ -130,6 +143,62 @@ def zeeman_expectation(mf, gauge_orig=(0, 0, 0), dm0=None):
     return numpy.einsum('xij,ji->x', h10, dm0).real
 
 
+def giao_density_coulomb(mol, dm):
+    '''Coulomb matrix of the first-order charge density that London orbitals
+    give with the zero-field density, J_kl = sum_ij D_ji (g ij|kl). It
+    vanishes for a closed shell, which is why pyscf.prop.nmr.dhf has no such
+    term; an open shell carries a current at zero field and needs it.'''
+    from pyscf.scf import _vhf
+    c1 = .5 / lib.param.LIGHT_SPEED
+    n2c = dm.shape[0] // 2
+    dmll = dm[:n2c,:n2c].copy()
+    dmss = dm[n2c:,n2c:].copy()
+    vj = numpy.zeros((3,n2c*2,n2c*2), dtype=numpy.complex128)
+    arg = (3, mol._atm, mol._bas, mol._env)
+
+    def contract(fn, intor, dms):
+        v = numpy.asarray(fn(intor, 'a4ij', ('ji->s2kl',), dms, *arg))
+        return v.reshape(3, n2c, n2c)
+    vj[:,:n2c,:n2c] = contract(_vhf.rdirect_mapdm, 'int2e_g1_spinor', dmll)
+    vj[:,n2c:,n2c:] = contract(_vhf.rdirect_mapdm, 'int2e_spgsp1spsp2_spinor', dmss) * c1**4
+    vj[:,n2c:,n2c:] += contract(_vhf.rdirect_bindm, 'int2e_g1spsp2_spinor', (dmll,)) * c1**2
+    vj[:,:n2c,:n2c] += contract(_vhf.rdirect_bindm, 'int2e_spgsp1_spinor', (dmss,)) * c1**2
+    for i in range(3):
+        vj[i] = lib.hermi_triu(vj[i], 1)
+    return vj
+
+
+def nuclear_charge_centre(mol):
+    z = mol.atom_charges()
+    return numpy.einsum('i,ix->x', z, mol.atom_coords()) / z.sum()
+
+
+def ket_derivative_overlap(mol, mb='RMB', origin=(0, 0, 0)):
+    '''<chi_mu | d chi_nu / dB_b> for London orbitals (with the magnetic
+    balance mb) in the gauge with the given origin: the phase of function
+    nu is -(i/2) B x (R_nu - origin) . r. With the origin at (0, 0, 0),
+    adding the Hermitian conjugate gives make_s10.'''
+    n2c = mol.nao_2c()
+    c = lib.param.LIGHT_SPEED
+    centre = numpy.zeros((n2c, 3))
+    for ia, (_, _, p0, p1) in enumerate(mol.aoslice_2c_by_atom()):
+        centre[p0:p1] = mol.atom_coord(ia) - numpy.asarray(origin)
+    eps = numpy.zeros((3, 3, 3))
+    eps[0,1,2] = eps[1,2,0] = eps[2,0,1] = 1
+    eps[0,2,1] = eps[2,1,0] = eps[1,0,2] = -1
+
+    def phase(r):       # -(i/2) (R_nu x r)_b
+        return -.5j * numpy.einsum('bcd,nc,dmn->bmn', eps, centre, r)
+    s01 = numpy.zeros((3, 2*n2c, 2*n2c), complex)
+    with mol.with_common_origin((0, 0, 0)):
+        s01[:,:n2c,:n2c] = phase(mol.intor('int1e_r_spinor', 3))
+        s01[:,n2c:,n2c:] = phase(mol.intor('int1e_sprsp_spinor', 3)) * (.25/c**2)
+    if dhf_nmr._balance(mb) == 'RMB':
+        t1 = mol.intor('int1e_giao_sa10sp_spinor', 3)
+        s01[:,n2c:,n2c:] += t1.conj().transpose(0, 2, 1) * (.25/c**2)
+    return s01
+
+
 def hyperfine_expectation(mf, atm_id, dm0=None):
     '''dE/dmu_v of the determinant, in units of alpha^2, for the magnetic
     moment mu of nucleus atm_id.'''
@@ -155,8 +224,37 @@ def unmix(directions, values):
 class _Response(dhf_nmr.NMR):
     '''Linear response of one Kramers-unrestricted determinant.'''
 
+    rotation_origin = None
+
     def _check_method(self, mf):
         dhf_nmr._check_method(mf)
+
+    def get_fock(self, dm0=None, gauge_orig=None):
+        if dm0 is None:
+            dm0 = self._scf.make_rdm1()
+        if gauge_orig is None:
+            gauge_orig = self.gauge_orig
+        h1 = dhf_nmr.get_fock(self, dm0, gauge_orig)
+        if gauge_orig is None:
+            h1 = h1 + giao_density_coulomb(self.mol, dm0)
+        return h1
+
+    def energy_derivative(self):
+        '''dE/dB_b of the determinant at zero field, with the basis set of
+        this object (London orbitals: independent of the origin).
+
+            E1 = Tr[D (h1 + G1[D]/2)] - Tr[W S1]
+        '''
+        mf = self._scf
+        dm0 = mf.make_rdm1()
+        occ = mf.mo_occ > 0
+        co = mf.mo_coeff[:,occ]
+        w = (co * mf.mo_energy[occ]).dot(co.conj().T)
+        f1 = self.get_fock(dm0)
+        h1 = self.get_fock(numpy.zeros_like(dm0))
+        s1 = self.get_ovlp(mf.mol)
+        e1 = .5 * numpy.einsum('xij,ji->x', h1 + f1, dm0) - numpy.einsum('xij,ji->x', s1, w)
+        return e1.real
 
     def _setup(self):
         mf = self._scf
@@ -289,6 +387,20 @@ class _Response(dhf_nmr.NMR):
             f = -f
         b = f.dot(rhs)
         x, res = self.solve(b, modes, tol, max_cycle)
+        if self.gauge_orig is None:
+            # The component along the spin rotations is not fixed by the
+            # equations. It is zero for the first-order orbitals in the
+            # gauge with the origin at the centre of nuclear charge (the
+            # coefficients alone depend on where the molecule is, through
+            # the phases of the London orbitals).
+            c = self._scf.mo_coeff
+            origin = self.rotation_origin
+            if origin is None:
+                origin = nuclear_charge_centre(self.mol)
+            t = lib.einsum('xpq,pa,qi->xai',
+                           ket_derivative_overlap(self.mol, self.mb, origin),
+                           c[:,self._vir].conj(), c[:,self._occ])
+            x = x - modes.dot(modes.T.dot(self._pack(numpy.einsum('x,xai->ai', f, t))))
         if not res < max(tol, 1e-12) * 1e3:
             raise RuntimeError('Open-shell response not converged: relative '
                                'residual %.1e' % res)
@@ -387,7 +499,7 @@ class PNMR(lib.StreamObject):
             mfs, sigma, dirs = self._references_along(axes, uhf)
             for it in range(4 if (isinstance(self.axes, str) and
                                   self.axes == 'principal') else 0):
-                e1 = unmix(dirs, [zeeman_expectation(mf, orig) for mf in mfs]).T
+                e1 = unmix(dirs, [self._response(mf).energy_derivative() for mf in mfs]).T
                 w, v = numpy.linalg.eigh(e1.dot(e1.T))
                 # nearest to the present axes, so that a molecule in its
                 # principal axes keeps its determinants
@@ -425,7 +537,7 @@ class PNMR(lib.StreamObject):
             self.directions = numpy.asarray(directions)
         orig = (0, 0, 0) if self.gauge_orig is None else self.gauge_orig
         # mu_B = 1/2: E1 = 1/2 B g S
-        self._e1 = numpy.array([zeeman_expectation(mf, orig) for mf in self.mfs])
+        self._e1 = numpy.array([self._response(mf).energy_derivative() for mf in self.mfs])
         self.g = unmix(self.directions, self._e1).T * (2 / s)
         # <Sigma>[k] = sum_u spin_tensor[k, u] e_u for the effective spin along e
         self.spin_tensor = unmix(self.directions, self._sigma).T
@@ -438,7 +550,10 @@ class PNMR(lib.StreamObject):
         return self.g, self.hfc
 
     def response(self, b):
-        obj = _Response(self.mfs[b])
+        return self._response(self.mfs[b])
+
+    def _response(self, mf):
+        obj = _Response(mf)
         obj.mb = self.mb
         obj.gauge_orig = self.gauge_orig
         obj.verbose = logger.QUIET

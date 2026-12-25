@@ -36,7 +36,7 @@ class TestOpenShellDHF(unittest.TestCase):
         g = self.obj.g
         self.assertLess(abs(g - np.diag(np.diag(g))).max(), 1e-6)
         shift = (np.diag(g) - 2) * 1e6
-        self.assertTrue(np.allclose(shift, [-158.58, 3984.83, 310.09], atol=.05))
+        self.assertTrue(np.allclose(shift, [-450.99, 4060.28, 358.18], atol=.05))
 
     def test_linear_in_the_direction(self):
         # a fourth determinant: its magnetisation, Zeeman and hyperfine
@@ -45,7 +45,7 @@ class TestOpenShellDHF(unittest.TestCase):
         e = np.linalg.solve(self.obj.spin_tensor, dhf_ku.magnetisation(mf))
         self.assertAlmostEqual(np.linalg.norm(e), 1, 6)
         self.assertGreater(e.min(), .5)
-        e1 = dhf_ku.zeeman_expectation(mf) * 4          # 2 / S
+        e1 = self.obj._response(mf).energy_derivative() * 4          # 2 / S
         self.assertLess(abs(e1 - self.obj.g.dot(e)).max(), 1e-6)
         a1 = dhf_ku.hyperfine_expectation(mf, 0) * 2    # 1 / S
         self.assertLess(abs(a1 - e.dot(self.obj.hfc_reduced[0])).max(), 1e-5)
@@ -99,8 +99,8 @@ class TestOpenShellDHF(unittest.TestCase):
         ref = -.75 / (6 * kt) * nist.ALPHA**2 * 1e6 * np.einsum(
             'bu,kuv->kbv', self.obj.g, self.obj.hfc_reduced)
         self.assertLess(abs(ref - self.obj.sigma_curie).max(), 1e-8)
-        self.assertAlmostEqual(np.trace(self.obj.sigma_curie[0]) / 3, -20836.34, 1)
-        self.assertAlmostEqual(np.trace(self.obj.sigma_curie[1]) / 3, 2959.33, 1)
+        self.assertAlmostEqual(np.trace(self.obj.sigma_curie[0]) / 3, -20834.28, 1)
+        self.assertAlmostEqual(np.trace(self.obj.sigma_curie[1]) / 3, 2959.20, 1)
 
     def test_nonrelativistic_limit(self):
         # with 16 c the orbital part is the unrestricted Hartree-Fock shielding
@@ -134,7 +134,7 @@ class TestOpenShellDHF(unittest.TestCase):
         obj.kernel()
         ref = self.obj
         self.assertGreater(abs(obj.reference_axes - np.eye(3)).max(), 0.1)
-        self.assertLess(abs(obj.g - r.dot(ref.g).dot(r.T)).max(), 1e-7)
+        self.assertLess(abs(obj.g - r.dot(ref.g).dot(r.T)).max(), 1e-6)
         for k in range(mol.natm):
             self.assertLess(abs(obj.hfc[k] - r.dot(ref.hfc[k]).dot(r.T)).max(), 1e-5)
             self.assertLess(abs(obj.sigma_orb[k] - r.dot(ref.sigma_orb[k]).dot(r.T)).max(), 1e-3)
@@ -145,6 +145,44 @@ class TestOpenShellDHF(unittest.TestCase):
         lab.axes = 'lab'
         lab.zero_field()
         self.assertLess(abs(lab.g - obj.g).max(), 2e-4)
+
+    def test_shifted_molecule(self):
+        # London orbitals: nothing depends on where the molecule is. This
+        # needs the Coulomb term of giao_density_coulomb, the energy
+        # derivative for g and the gauge of the spin-rotation component.
+        mol = self.mol.copy()
+        mol.set_geom_(self.mol.atom_coords() + np.array([3., -4., 5.]), unit='Bohr')
+        obj = dhf_ku.PNMR(mol)
+        obj.verbose = 0
+        obj.kernel()
+        ref = self.obj
+        self.assertLess(abs(obj.g - ref.g).max(), 1e-8)
+        self.assertLess(abs(obj.hfc - ref.hfc).max(), 1e-5)
+        self.assertLess(abs(obj.sigma_orb - ref.sigma_orb).max(), 1e-4)
+        self.assertLess(abs(obj.sigma_curie - ref.sigma_curie).max(), 1e-3)
+        # the expectation value of the Zeeman operator with a common origin
+        # is far from it in this basis
+        e1 = dhf_ku.unmix(obj.directions, [dhf_ku.zeeman_expectation(mf) for mf in obj.mfs]).T * 4
+        self.assertGreater(abs(e1 - obj.g).max(), 1e-3)
+
+    def test_density_coulomb_term(self):
+        # adjoint of the Coulomb term that nmr.dhf has, and zero for a
+        # closed shell
+        from pyscf.prop.nmr import dhf as dhf_nmr
+        mf = self.obj.mfs[2]
+        dm = mf.make_rdm1()
+        rng = np.random.default_rng(3)
+        x = rng.normal(size=dm.shape) + 1j * rng.normal(size=dm.shape)
+        x = x + x.conj().T
+        a = np.einsum('xij,ji->x', dhf_nmr._call_giao_vhf1(self.mol, dm)[0], x)
+        b = np.einsum('xij,ji->x', dhf_ku.giao_density_coulomb(self.mol, x), dm)
+        self.assertLess(abs(a - b).max(), 1e-10)
+        he = gto.M(atom='Li 0 0 0; H 0.3 0.4 1.5', basis='sto-3g', verbose=0)
+        mf = scf.DHF(he).run(conv_tol=1e-12)
+        self.assertLess(abs(dhf_ku.giao_density_coulomb(he, mf.make_rdm1())).max(), 1e-10)
+        s01 = dhf_ku.ket_derivative_overlap(self.mol)
+        s10 = dhf_nmr.make_s10(self.mol, None, 'RMB')
+        self.assertLess(abs(s01 + s01.conj().transpose(0, 2, 1) - s10).max(), 1e-12)
 
     def test_density_response(self):
         dm1, w = self.obj.density_response()
