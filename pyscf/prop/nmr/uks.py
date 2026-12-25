@@ -108,6 +108,7 @@ def get_vxc_giao(ni, mol, grids, xc_code, dms, max_memory=2000, verbose=None,
             rho = (make_rho(0, ao, mask, 'MGGA'), make_rho(1, ao, mask, 'MGGA'))
             vxc = ni.eval_xc(xc_code, rho, 1, deriv=1)[1]
             vrho, vsigma, vtau = vxc[0], vxc[1], vxc[3]
+            rks_nmr._check_no_laplacian(vxc)
             ig = mol.eval_gto('GTOval_ig', coords, 3, non0tab=mask, out=buf1)
             ipig = mol.eval_gto('GTOval_ipig', coords, 9, non0tab=mask, out=buf)
             for s in (0, 1):

@@ -32,6 +32,10 @@ def _check_tau_gauge(tau_gauge):
     if tau_gauge not in TAU_GAUGES:
         raise ValueError("tau_gauge must be 'dobson', 'ms' or 'none'")
 
+def _check_no_laplacian(vxc):
+    if vxc[2] is not None and abs(numpy.asarray(vxc[2])).max() > 0:
+        raise NotImplementedError('functionals of the Laplacian of the density')
+
 def get_vxc_giao(ni, mol, grids, xc_code, dms, max_memory=2000, verbose=None,
                  tau_gauge='dobson'):
     xctype = ni._xc_type(xc_code)
@@ -94,6 +98,7 @@ def get_vxc_giao(ni, mol, grids, xc_code, dms, max_memory=2000, verbose=None,
             rho = make_rho(0, ao, mask, 'MGGA')
             vxc = ni.eval_xc(xc_code, rho, 0, deriv=1)[1]
             vrho, vsigma, vtau = vxc[0], vxc[1], vxc[3]
+            _check_no_laplacian(vxc)
             wv = numpy.empty((4,weight.size))
             wv[0]  = weight * vrho
             wv[1:] = rho[1:4] * (weight * vsigma * 2)
