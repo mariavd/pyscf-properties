@@ -47,8 +47,17 @@ is a state of an effective spin only up to terms of second order in the
 spin-orbit coupling.
 
 Limits: Hartree-Fock here, Kohn-Sham in pyscf.prop.nmr.dks_ku; one
-Kramers-unrestricted determinant per direction (no orbital degeneracy); the zero-field splitting of S > 1/2 is
-neglected in the thermal average; Dirac-Coulomb with (SS|SS).
+Kramers-unrestricted determinant per direction (no orbital degeneracy);
+Dirac-Coulomb with (SS|SS).
+
+Higher spin (S >= 1): the high-spin determinant with 2S unpaired electrons
+is used in the same way, with g and the hyperfine tensors per unit of S.
+The three determinants then differ in energy by the zero-field splitting
+(zero_field_splitting gives an estimate), and the spin-rotation modes have
+Hessian values of that size instead of zero. The thermal average neglects
+the splitting, so it holds where the splitting is small against kT; kernel
+warns otherwise. A determinant along a direction that is not a principal
+axis of the splitting is held there by the constraint of constrain_spin.
 
 Derivation and checks: "Magnetically induced currents of open-shell
 molecules at the relativistic level" (GIMIC project, 25 December 2026).
@@ -691,6 +700,25 @@ class PNMR(lib.StreamObject):
         self.hfc = self.hfc_reduced * (fac * nuc_mag * nist.ALPHA**2 * au2mhz)[:,None,None]
         return self.hfc
 
+    def zero_field_splitting(self):
+        '''Estimate of the zero-field splitting from the energies of the
+        three determinants, for S >= 1 (None for a doublet): the diagonal
+        of the traceless tensor D of the effective-spin Hamiltonian S.D.S
+        in the reference axes (rows of reference_axes), in hartree,
+
+            E_u - mean(E) = S (S - 1/2) D_uu .
+
+        Only the part that the Hamiltonian has: Dirac-Coulomb gives the
+        spin-orbit part, and the spin-spin part, which dominates in light
+        molecules, needs the Breit or Gaunt term. The thermal average of
+        the shielding neglects D and holds for |D| << kT.'''
+        s = effective_spin(self.mol)
+        if s < 1:
+            return None
+        self.build_references()
+        e = numpy.array([mf.e_tot for mf in self.mfs])
+        return (e - e.mean()) / (s * (s - .5))
+
     def response(self, b):
         return self._response(self.mfs[b])
 
@@ -721,6 +749,15 @@ class PNMR(lib.StreamObject):
         self.fields = numpy.array(fields)
         self.sigma_orb = unmix(self.fields, cols).transpose(1, 0, 2)
         kt = KB_HARTREE * self.temperature
+        self.zfs = self.zero_field_splitting()
+        if self.zfs is not None:
+            spread = numpy.ptp([mf.e_tot for mf in self.mfs])
+            log.info('zero-field splitting (estimate, diagonal of D in the reference axes, '
+                     'hartree): %s', self.zfs)
+            if spread > .1 * kt:
+                log.warn('The energies of the three determinants differ by %.1e hartree, '
+                         'kT is %.1e: the zero-field splitting is not small, and the Curie '
+                         'term S(S+1)/(3kT) is not valid at this temperature', spread, kt)
         self.sigma_curie = (-s * (s + 1) / (6 * kt) * nist.ALPHA**2 * 1e6
                             * numpy.einsum('bu,kuv->kbv', self.g, self.hfc_reduced))
         self.sigma = self.sigma_orb + self.sigma_curie

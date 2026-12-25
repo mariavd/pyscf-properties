@@ -174,6 +174,29 @@ class TestOpenShellDKS(unittest.TestCase):
         self.assertLess(abs(shifted.sigma_orb - self.obj.sigma_orb).max(), 1e-4)
 
 
+class TestHigherSpinDKS(unittest.TestCase):
+    def test_triplet(self):
+        # CH2, S = 1: g and the hyperfine tensors per unit of S do not
+        # depend on where the molecule is
+        mol = gto.M(atom='C 0 0 0; H 0 0.98 0.42; H 0 -0.98 0.42', basis='sto-3g',
+                    spin=2, verbose=0)
+        res = []
+        for shift in (0., 3.):
+            m = mol.copy()
+            m.set_geom_(mol.atom_coords() + shift * np.array([1., -1., 2.]), unit='Bohr')
+            obj = dks_ku.PNMR(m, 'lda,vwn')
+            obj.verbose = 0
+            obj.grids_level = 1
+            obj.zero_field()
+            res.append(obj)
+        a, b = res
+        self.assertLess(abs(a.g - 2 * np.eye(3)).max(), 1e-3)
+        self.assertGreater(abs(a.g - 2 * np.eye(3)).max(), 2e-5)
+        self.assertLess(abs(a.g - b.g).max(), 1e-8)
+        self.assertLess(abs(a.hfc - b.hfc).max(), 1e-4)
+        self.assertEqual(len(a.zero_field_splitting()), 3)
+
+
 if __name__ == '__main__':
     print('Tests for open-shell DKS')
     unittest.main()

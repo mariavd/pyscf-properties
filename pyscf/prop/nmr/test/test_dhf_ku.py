@@ -216,6 +216,91 @@ class TestOpenShellDHF(unittest.TestCase):
         self.assertLess(abs(dm1 - dm1.conj().transpose(0, 2, 1)).max(), 1e-12)
 
 
+class TestHigherSpin(unittest.TestCase):
+    """S = 1 (CH2) and S = 3/2 (N atom): the high-spin determinant, with g
+    and the hyperfine tensors per unit of S and the factor S(S+1)"""
+    @classmethod
+    def setUpClass(cls):
+        cls.mol = gto.M(atom='C 0 0 0; H 0 0.98 0.42; H 0 -0.98 0.42', basis='sto-3g',
+                        spin=2, verbose=0)
+        cls.obj = dhf_ku.PNMR(cls.mol)
+        cls.obj.verbose = 0
+        cls.obj.kernel()
+
+    def test_triplet(self):
+        obj = self.obj
+        self.assertAlmostEqual(obj.mfs[0].e_tot, -38.44675258, 7)
+        self.assertTrue(np.allclose((np.diag(obj.g) - 2) * 1e6, [19.52, -109.45, 54.92], atol=.05))
+        self.assertAlmostEqual(np.trace(obj.hfc[0]) / 3, 360.3384, 2)
+        self.assertAlmostEqual(np.trace(obj.hfc[1]) / 3, -76.3224, 2)
+        kt = nist.BOLTZMANN / nist.HARTREE2J * 298.15
+        ref = -1 * 2 / (6 * kt) * nist.ALPHA**2 * 1e6 * np.einsum(
+            'bu,kuv->kbv', obj.g, obj.hfc_reduced)
+        self.assertLess(abs(ref - obj.sigma_curie).max(), 1e-8)
+        self.assertAlmostEqual(np.trace(obj.sigma_curie[0]) / 3 * 1e-3, -101.0820, 3)
+
+    def test_zero_field_splitting(self):
+        # the determinants differ in energy, E_u - mean = S (S - 1/2) D_uu,
+        # and turning the spin of determinant u towards v costs
+        # (E_v - E_u) sin^2: the Hessian values of the spin rotations
+        obj = self.obj
+        e = np.array([mf.e_tot for mf in obj.mfs])
+        self.assertGreater(e.max() - e.min(), 2e-8)
+        self.assertLess(abs(obj.zfs.sum()), 1e-12)
+        self.assertLess(abs(obj.zfs * .5 - (e - e.mean())).max(), 1e-14)
+        for u in range(3):
+            ref = sorted(2 * (e[v] - e[u]) for v in range(3) if v != u)
+            self.assertLess(abs(np.sort(obj.info[u]['soft_mode_energies']) - ref).max(), 5e-9)
+        # none for a doublet
+        self.assertIsNone(dhf_ku.PNMR(nh2()).zero_field_splitting())
+
+    def test_triplet_nonrelativistic_limit(self):
+        from pyscf.prop import hfc
+        uhf = scf.UHF(self.mol).run(conv_tol=1e-12)
+        ref = nmr.UHF(uhf)
+        ref.verbose = 0
+        ref = ref.kernel()
+        # Fermi-contact and dipolar terms per unit of S, with g_e
+        a_ref = np.array(hfc.uhf.make_fcdip(hfc.uhf.HFC(uhf), uhf.make_rdm1(), range(3)))
+        cut = {'remove_overlap_zero_eigenvalue': False} \
+            if hasattr(scf.hf, 'remove_overlap_zero_eigenvalue') else {}
+        with lib.temporary_env(lib.param, LIGHT_SPEED=lib.param.LIGHT_SPEED * 16), \
+                lib.temporary_env(scf.hf, **cut):
+            obj = dhf_ku.PNMR(self.mol)
+            obj.verbose = 0
+            obj.uhf = uhf
+            obj.kernel()
+        self.assertLess(abs(obj.sigma_orb - ref).max(), 2e-2)
+        self.assertLess(abs(obj.g - 2 * np.eye(3)).max(), 1e-4)
+        self.assertLess(abs(obj.hfc * (nist.G_ELECTRON / 2) - a_ref).max(), 2e-2)
+        self.assertGreater(abs(a_ref).max(), 400)
+
+    def test_triplet_shifted_molecule(self):
+        mol = self.mol.copy()
+        mol.set_geom_(self.mol.atom_coords() + np.array([3., -4., 5.]), unit='Bohr')
+        obj = dhf_ku.PNMR(mol)
+        obj.verbose = 0
+        obj.kernel()
+        ref = self.obj
+        self.assertLess(abs(obj.g - ref.g).max(), 1e-7)
+        self.assertLess(abs(obj.hfc - ref.hfc).max(), 1e-5)
+        self.assertLess(abs(obj.sigma_orb - ref.sigma_orb).max(), 1e-4)
+        self.assertLess(abs(obj.sigma_curie - ref.sigma_curie).max(), 1e-2)
+
+    def test_quartet_atom(self):
+        mol = gto.M(atom='N 0.3 -0.2 0.5', basis='sto-3g', spin=3, verbose=0)
+        obj = dhf_ku.PNMR(mol)
+        obj.verbose = 0
+        obj.kernel()
+        self.assertLess(abs(obj.g - obj.g[0, 0] * np.eye(3)).max(), 1e-9)
+        self.assertAlmostEqual((obj.g[0, 0] - 2) * 1e6, -136.29, 1)
+        self.assertLess(abs(obj.zfs).max(), 1e-10)
+        kt = nist.BOLTZMANN / nist.HARTREE2J * 298.15
+        ref = -1.5 * 2.5 / (6 * kt) * nist.ALPHA**2 * 1e6 * np.einsum(
+            'bu,kuv->kbv', obj.g, obj.hfc_reduced)
+        self.assertLess(abs(ref - obj.sigma_curie).max(), 1e-8)
+
+
 if __name__ == '__main__':
     print('Tests for open-shell DHF magnetic properties')
     unittest.main()
