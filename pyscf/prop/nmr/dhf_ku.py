@@ -46,8 +46,8 @@ the origin at the centre of nuclear charge. Moving that reference point by
 is a state of an effective spin only up to terms of second order in the
 spin-orbit coupling.
 
-Limits: Hartree-Fock only; one Kramers-unrestricted determinant per
-direction (no orbital degeneracy); the zero-field splitting of S > 1/2 is
+Limits: Hartree-Fock here, Kohn-Sham in pyscf.prop.nmr.dks_ku; one
+Kramers-unrestricted determinant per direction (no orbital degeneracy); the zero-field splitting of S > 1/2 is
 neglected in the thermal average; Dirac-Coulomb with (SS|SS).
 
 Derivation and checks: "Magnetically induced currents of open-shell
@@ -95,65 +95,66 @@ def magnetised_guess(mol, direction, uhf=None):
     return dm
 
 
-class SpinRotationConvergence:
-    '''Convergence test for the SCF iterations of a magnetised determinant.
+def constrain_spin(mf, sigma):
+    '''Hold the direction of the magnetisation during the SCF iterations.
 
     In mean-field theory the energy depends a little on the direction of the
-    magnetisation (1e-8 hartree in NH2), so that away from the stationary
-    directions the orbital gradient keeps a component that turns the spin,
-    and the iterations go on turning it slowly. The test is therefore on the
-    gradient without the rotations by the spin operator, which removes most
-    of that component: the energy change is below conv_tol and that gradient
-    is below conv_tol_grad, or it is below 30 conv_tol_grad and has stopped
-    falling. The gradient outside the two soft rotations themselves is
-    reported by _Response.torque_free_response.
+    magnetisation (1e-8 hartree in NH2 with Hartree-Fock, 1e-7 with LDA), so
+    away from the stationary directions the orbital gradient keeps a
+    component that turns the spin, and the iterations go on turning it
+    slowly without ever converging. The Fock matrix therefore gets the term
+    -lambda.Sigma, with lambda chosen in every iteration so that no torque is
+    left,
 
-    spin(cv, co, e_vir) returns the virtual-occupied blocks of Sigma_x,y,z.
+        d E / d theta_k = Im Tr[F S^-1 Sigma_k D] = 0 ,
+
+    for the rotations exp(-i theta_k Sigma_k / 2). The converged determinant
+    is the stationary point of the energy for its direction of the
+    magnetisation: the exact SCF solution in the field lambda, which acts on
+    the spin only, is perpendicular to the magnetisation and is of the size
+    of that anisotropy. lambda is kept in mf.spin_constraint.
+
+    sigma: matrices of the spin operator in the basis of the Fock matrix.
     '''
-    def __init__(self, spin, conv_tol, conv_tol_grad):
-        self.spin, self.conv_tol, self.conv_tol_grad = spin, conv_tol, conv_tol_grad
-        self.history = []
-        self.stalled = False
+    get_fock0 = mf.get_fock
+    cache = {}
 
-    def __call__(self, envs):
-        c, occ = envs['mo_coeff'], envs['mo_occ'] > 0
-        co, cv = c[:,occ], c[:,~occ]
-
-        def pack(x):
-            return numpy.concatenate([x.real.ravel(), x.imag.ravel()])
-        rot = numpy.array([pack(-.5j * x) for x in self.spin(cv, co, envs['mo_energy'][~occ])]).T
-        g = pack(reduce(numpy.dot, (cv.conj().T, envs['fock'], co)))
-        g = numpy.linalg.norm(g - rot.dot(numpy.linalg.lstsq(rot, g, rcond=1e-6)[0]))
-        self.history.append(g)
-        if abs(envs['e_tot'] - envs['last_hf_e']) >= self.conv_tol:
-            return False
-        if g < self.conv_tol_grad:
-            return True
-        last = self.history[-4:]
-        if (len(last) == 4 and max(last) < 30 * self.conv_tol_grad
-                and min(last) > .8 * max(last)):
-            self.stalled = True
-        # PySCF asks once more after the last diagonalisation
-        return self.stalled and g < 30 * self.conv_tol_grad
+    def get_fock(h1e=None, s1e=None, vhf=None, dm=None, *args, **kwargs):
+        if h1e is None:
+            h1e = mf.get_hcore()
+        if s1e is None:
+            s1e = mf.get_ovlp()
+        if dm is None:
+            dm = mf.make_rdm1()
+        if vhf is None:
+            vhf = mf.get_veff(mf.mol, dm)
+        if 'sinv_sigma' not in cache:
+            cache['sinv_sigma'] = numpy.array([numpy.linalg.solve(s1e, x) for x in sigma])
+        a = numpy.array([x.dot(dm) for x in cache['sinv_sigma']])
+        tau = numpy.einsum('pq,kqp->k', h1e + numpy.asarray(vhf), a).imag
+        m = numpy.einsum('jpq,kqp->kj', sigma, a).imag
+        lam = numpy.linalg.lstsq(m, tau, rcond=1e-6)[0]
+        mf.spin_constraint = lam
+        return get_fock0(h1e - numpy.einsum('j,jpq->pq', lam, sigma), s1e, vhf, dm,
+                         *args, **kwargs)
+    mf.get_fock = get_fock
+    mf.spin_constraint = numpy.zeros(3)
+    return mf
 
 
 def reference(mol, direction, uhf=None, conv_tol=1e-12, conv_tol_grad=1e-8,
-              max_cycle=200, verbose=0):
+              max_cycle=200, verbose=0, mf=None):
     '''Converged Kramers-unrestricted DHF determinant magnetised along
-    direction. For conv_tol_grad see SpinRotationConvergence.'''
-    mf = scf.dhf.DHF(mol)
+    direction (see constrain_spin). mf: another
+    four-component mean-field object to converge instead (Kohn-Sham).'''
+    if mf is None:
+        mf = scf.dhf.DHF(mol)
     mf.conv_tol = conv_tol
     mf.conv_tol_grad = conv_tol_grad
     mf.max_cycle = max_cycle
     mf.direct_scf_tol = min(mf.direct_scf_tol, 1e-15)
     mf.verbose = verbose
-    sigma = spin_matrices(mol)
-
-    def spin(cv, co, e_vir):
-        # without the negative-energy states, see _Response._spin_rotations
-        pos = (e_vir > -lib.param.LIGHT_SPEED**2)[:,None]
-        return [pos * reduce(numpy.dot, (cv.conj().T, x, co)) for x in sigma]
-    mf.check_convergence = SpinRotationConvergence(spin, conv_tol, conv_tol_grad)
+    constrain_spin(mf, spin_matrices(mol))
     mf.kernel(magnetised_guess(mol, direction, uhf))
     if mf.mo_coeff.shape[1] != mf.mo_coeff.shape[0]:
         raise RuntimeError(
@@ -324,7 +325,7 @@ class _Response(dhf_nmr.NMR):
             dm0 = self._scf.make_rdm1()
         if gauge_orig is None:
             gauge_orig = self.gauge_orig
-        h1 = dhf_nmr.get_fock(self, dm0, gauge_orig)
+        h1 = self._fock_base(dm0, gauge_orig)
         if gauge_orig is None:
             h1 = h1 + giao_density_coulomb(self.mol, dm0)
         if dhf_nmr._balance(self.mb) == 'RMB':
@@ -334,6 +335,9 @@ class _Response(dhf_nmr.NMR):
                 with self.mol.with_common_origin(gauge_orig):
                     h1 = h1 + rmb_coulomb_correction(self.mol, dm0, 'cg')
         return h1
+
+    def _fock_base(self, dm0, gauge_orig):
+        return dhf_nmr.get_fock(self, dm0, gauge_orig)
 
     def energy_derivative(self):
         '''dE/dB_b of the determinant at zero field, with the basis set of
@@ -412,6 +416,11 @@ class _Response(dhf_nmr.NMR):
         res = numpy.linalg.norm(dinv * (proj(self.hessian(x)) - pb)) / numpy.linalg.norm(dinv * pb)
         return x, res
 
+    def induced_potential(self, dm1):
+        '''Change of the Fock matrix for the Hermitian change dm1 of the
+        density matrix.'''
+        return self._scf.get_veff(self.mol, dm1, hermi=1)
+
     def _spin_rotations(self):
         '''Virtual-occupied blocks of the generators -i/2 Sigma_v of the
         rotations of the spin, the starting vectors of soft_modes.'''
@@ -486,7 +495,8 @@ class _Response(dhf_nmr.NMR):
         self._setup()
         modes, w = self.soft_modes()
         rhs, occ_part = self.rhs()
-        # what is left of the SCF gradient outside the two soft rotations
+        # SCF gradient with the constraint on the spin direction, split
+        # into the two soft rotations and the rest
         mf = self._scf
         grad = self._pack(reduce(numpy.dot, (mf.mo_coeff[:,self._vir].conj().T, mf.get_fock(),
                                              mf.mo_coeff[:,self._occ])))
@@ -520,7 +530,8 @@ class _Response(dhf_nmr.NMR):
             raise RuntimeError('Open-shell response not converged: relative '
                                'residual %.1e' % res)
         mo1 = self._unpack(x)[0] + numpy.einsum('x,xpi->pi', f, occ_part)
-        info = {'scf_gradient_spin_rotation': float(grad_soft),
+        info = {'spin_constraint': numpy.asarray(getattr(mf, 'spin_constraint', numpy.zeros(3))).tolist(),
+                'scf_gradient_spin_rotation': float(grad_soft),
                 'scf_gradient_rest': float(grad_rest),
                 'soft_mode_energies': w.tolist(),
                 'torque_singular_values': sv.tolist(),
@@ -576,11 +587,14 @@ class PNMR(lib.StreamObject):
         self.conv_tol = 1e-10
         self.max_cycle_cphf = 200
         self.scf_conv_tol = 1e-12
-        self.scf_conv_tol_grad = 1e-8     # see SpinRotationConvergence
+        self.scf_conv_tol_grad = 1e-8
         self.uhf = None              # optional converged UHF used as the start
         self.axes = 'principal'      # magnetisation directions of the determinants
         self.mfs = None
         self._keys = set(self.__dict__.keys())
+
+    def _start(self):
+        return scf.UHF(self.mol).run(conv_tol=1e-11, verbose=0)
 
     def _reference(self, direction, uhf):
         return reference(self.mol, direction, uhf, self.scf_conv_tol,
@@ -608,7 +622,7 @@ class PNMR(lib.StreamObject):
         if self.mfs is None:
             uhf = self.uhf
             if uhf is None:
-                uhf = scf.UHF(self.mol).run(conv_tol=1e-11, verbose=0)
+                uhf = self._start()
                 if not uhf.converged:
                     raise RuntimeError('The unrestricted starting calculation did not converge')
             orig = (0, 0, 0) if self.gauge_orig is None else self.gauge_orig

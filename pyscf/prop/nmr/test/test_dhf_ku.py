@@ -54,10 +54,12 @@ class TestOpenShellDHF(unittest.TestCase):
         obj = dhf_ku._Response(mf)
         obj.verbose = 0
         f, _, info = obj.torque_free_response()
-        # away from the principal axes the iterations end with a gradient
-        # that turns the spin, and nothing else
+        # away from the principal axes a small field on the spin holds the
+        # magnetisation (constrain_spin); with it the determinant is converged
         self.assertLess(info['scf_gradient_rest'], 1e-7)
-        self.assertLess(info['scf_gradient_spin_rotation'], 1e-6)
+        self.assertLess(info['scf_gradient_spin_rotation'], 1e-7)
+        self.assertLess(np.linalg.norm(info['spin_constraint']), 1e-6)
+        self.assertGreater(np.linalg.norm(info['spin_constraint']), 1e-12)
         ef = self.obj.g.T.dot(f)
         self.assertLess(abs(ef / np.linalg.norm(ef) - e).max(), 5e-4)
 
