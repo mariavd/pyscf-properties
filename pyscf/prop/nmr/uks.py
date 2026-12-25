@@ -17,6 +17,7 @@
 #
 
 
+from functools import reduce
 import numpy
 from pyscf import lib
 from pyscf.lib import logger
@@ -27,7 +28,8 @@ from pyscf.prop.nmr import rks as rks_nmr
 from pyscf.prop.nmr import uhf as uhf_nmr
 
 
-def get_vxc_giao(ni, mol, grids, xc_code, dms, max_memory=2000, verbose=None):
+def get_vxc_giao(ni, mol, grids, xc_code, dms, max_memory=2000, verbose=None,
+                 tau_gauge='dobson'):
     xctype = ni._xc_type(xc_code)
     make_rho, nset, nao = ni._gen_rho_evaluator(mol, dms, hermi=1)
     ngrids = len(grids.weights)
@@ -95,8 +97,78 @@ def get_vxc_giao(ni, mol, grids, xc_code, dms, max_memory=2000, verbose=None):
             rks_nmr._gga_sum_(vmat[1], mol, ao, giao, wvb, mask, shls_slice, ao_loc)
             vxc = vrho = vsigma = aow = None
     elif xctype == 'MGGA':
-        raise NotImplementedError('meta-GGA')
+        rks_nmr._check_tau_gauge(tau_gauge)
+        dm0 = numpy.asarray(dms)
+        buf = numpy.empty((9,blksize,nao))
+        buf1 = numpy.empty((3,blksize,nao))
+        ao_deriv = 1
+        for ao, mask, weight, coords \
+                in ni.block_loop(mol, grids, nao, ao_deriv, max_memory,
+                                 blksize=blksize):
+            rho = (make_rho(0, ao, mask, 'MGGA'), make_rho(1, ao, mask, 'MGGA'))
+            vxc = ni.eval_xc(xc_code, rho, 1, deriv=1)[1]
+            vrho, vsigma, vtau = vxc[0], vxc[1], vxc[3]
+            ig = mol.eval_gto('GTOval_ig', coords, 3, non0tab=mask, out=buf1)
+            ipig = mol.eval_gto('GTOval_ipig', coords, 9, non0tab=mask, out=buf)
+            for s in (0, 1):
+                wv = numpy.empty((4,weight.size))
+                wv[0]  = weight * vrho[:,s]
+                wv[1:] = rho[s][1:4] * (weight * vsigma[:,2*s] * 2)  # sigma_uu, sigma_dd
+                wv[1:]+= rho[1-s][1:4] * (weight * vsigma[:,1])      # sigma_ud
+                aow = numpy.einsum('npi,np->pi', ao[:4], wv)
+                for b in range(3):
+                    vmat[s,b] += numint._dot_ao_ao(mol, aow, ig[b], mask, shls_slice, ao_loc)
+                rks_nmr._gga_sum_(vmat[s], mol, ao, ipig, wv, mask, shls_slice, ao_loc)
 
+                wt = weight * vtau[:,s] * .5
+                rks_nmr._tau_sum_(vmat[s], mol, ao, ipig, wt, mask, shls_slice, ao_loc)
+                if tau_gauge == 'ms':
+                    rks_nmr._ms_sum_(vmat[s], mol, ao, coords, wt, mask, shls_slice, ao_loc)
+                elif tau_gauge == 'dobson':
+                    jcur = rks_nmr._giao_current(ao, ig, ipig, dm0[s])
+                    jcur *= rks_nmr._current_kernel(rho[s][0], vtau[:,s]) * weight * .5
+                    rks_nmr._current_sum_(vmat[s], mol, ao, -jcur, mask, shls_slice, ao_loc)
+            rho = vxc = vrho = vsigma = vtau = wv = aow = None
+
+    return vmat - vmat.transpose(0,1,3,2)
+
+def get_vxc_cg(ni, mol, grids, xc_code, dms, gauge_orig, max_memory=2000):
+    """Meta-GGA term of the first-order Fock matrices with a common gauge
+    origin and tau(pi) of Maximoff and Scuseria; see rks.get_vxc_cg."""
+    make_rho, nset, nao = ni._gen_rho_evaluator(mol, dms, hermi=1)
+    shls_slice = (0, mol.nbas)
+    ao_loc = mol.ao_loc_nr()
+    vmat = numpy.zeros((2,3,nao,nao))
+    for ao, mask, weight, coords \
+            in ni.block_loop(mol, grids, nao, 1, max_memory):
+        rho = (make_rho(0, ao, mask, 'MGGA'), make_rho(1, ao, mask, 'MGGA'))
+        vtau = ni.eval_xc(xc_code, rho, 1, deriv=1)[1][3]
+        for s in (0, 1):
+            rks_nmr._ms_sum_(vmat[s], mol, ao, coords - numpy.asarray(gauge_orig),
+                             weight * vtau[:,s] * .5, mask, shls_slice, ao_loc)
+    return vmat - vmat.transpose(0,1,3,2)
+
+def current_response(ni, mol, grids, xc_code, dm0, dms, max_memory=2000):
+    """Induced potential of the current density of each spin for Dobson's
+    tau, tau_s - |j_s|^2/2n_s; dms has the shape (2, nset, nao, nao). See
+    rks.current_response."""
+    make_rho, nset, nao = ni._gen_rho_evaluator(mol, dm0, hermi=1)
+    dms = numpy.asarray(dms).reshape(2,-1,nao,nao)
+    shls_slice = (0, mol.nbas)
+    ao_loc = mol.ao_loc_nr()
+    vmat = numpy.zeros(dms.shape)
+    for ao, mask, weight, coords \
+            in ni.block_loop(mol, grids, nao, 1, max_memory):
+        rho = (make_rho(0, ao, mask, 'MGGA'), make_rho(1, ao, mask, 'MGGA'))
+        vtau = ni.eval_xc(xc_code, rho, 1, deriv=1)[1][3]
+        for s in (0, 1):
+            k = rks_nmr._current_kernel(rho[s][0], vtau[:,s]) * weight * .5
+            j = numpy.empty((dms.shape[1],3,weight.size))
+            for i, dm in enumerate(dms[s]):
+                c = numpy.dot(ao[0], dm.T)
+                for d in range(3):
+                    j[i,d] = numpy.einsum('pi,pi->p', c, ao[1+d])
+            rks_nmr._current_sum_(vmat[s], mol, ao, j*k, mask, shls_slice, ao_loc)
     return vmat - vmat.transpose(0,1,3,2)
 
 def get_fock(nmrobj, dm0=None, gauge_orig=None):
@@ -119,7 +191,8 @@ def get_fock(nmrobj, dm0=None, gauge_orig=None):
         # Attach mo_coeff and mo_occ to improve get_vxc_giao efficiency
         dm0 = lib.tag_array(dm0, mo_coeff=mf.mo_coeff, mo_occ=mf.mo_occ)
         h1 = -get_vxc_giao(ni, mol, mf.grids, mf.xc, dm0,
-                           max_memory=max_memory, verbose=nmrobj.verbose)
+                           max_memory=max_memory, verbose=nmrobj.verbose,
+                           tau_gauge=nmrobj.tau_gauge)
 
         intor = mol._add_suffix('int2e_ig1')
         # LC functionals can have long-range exchange even when hyb is zero.
@@ -142,22 +215,91 @@ def get_fock(nmrobj, dm0=None, gauge_orig=None):
     else:
         with mol.with_common_origin(gauge_orig):
             h1 = -.5 * mol.intor('int1e_cg_irxp', 3)
-            h1 = (h1, h1)
+            h1 = numpy.array((h1, h1))
+        mf = nmrobj._scf
+        ni = mf._numint
+        if ni._xc_type(mf.xc) == 'MGGA':
+            rks_nmr._check_tau_gauge(nmrobj.tau_gauge)
+            if nmrobj.tau_gauge == 'ms':
+                h1 -= get_vxc_cg(ni, mol, mf.grids, mf.xc, dm0, gauge_orig,
+                                 max(2000, mf.max_memory*.9-lib.current_memory()[0]))
     if nmrobj.chkfile:
         lib.chkfile.dump(nmrobj.chkfile, 'nmr/h1', h1)
     return h1
+
+def gen_vind(mf, mo_coeff, mo_occ, tau_gauge='dobson'):
+    '''Induced potential: exact exchange of hybrid functionals and, for
+    meta-GGA functionals with Dobson's tau, the response of the current
+    density of each spin.'''
+    ni = mf._numint
+    mol = mf.mol
+    hybrid = ni.libxc.is_hybrid_xc(mf.xc)
+    current = ni._xc_type(mf.xc) == 'MGGA' and tau_gauge == 'dobson'
+    if hybrid:
+        vresp = mf.gen_response(hermi=2)
+    occidxa = mo_occ[0] > 0
+    occidxb = mo_occ[1] > 0
+    orboa = mo_coeff[0][:,occidxa]
+    orbob = mo_coeff[1][:,occidxb]
+    nocca = orboa.shape[1]
+    noccb = orbob.shape[1]
+    nao, nmo = mo_coeff[0].shape
+    dm0 = mf.make_rdm1(mo_coeff, mo_occ)
+    def vind(mo1):
+        nset = mo1.shape[0]
+        mo1a = mo1[:,:nocca*nmo].reshape(nset,nmo,nocca)
+        mo1b = mo1[:,nocca*nmo:].reshape(nset,nmo,noccb)
+        dm1a = [reduce(numpy.dot, (mo_coeff[0], x, orboa.T.conj())) for x in mo1a]
+        dm1b = [reduce(numpy.dot, (mo_coeff[1], x, orbob.T.conj())) for x in mo1b]
+        dm1 = numpy.asarray(([d1-d1.conj().T for d1 in dm1a],
+                             [d1-d1.conj().T for d1 in dm1b]))
+        v1ao = 0
+        if hybrid:
+            v1ao = v1ao + vresp(dm1)
+        if current:
+            max_memory = max(2000, mf.max_memory*.9-lib.current_memory()[0])
+            v1ao = v1ao + current_response(ni, mol, mf.grids, mf.xc, dm0, dm1, max_memory)
+        v1a = [reduce(numpy.dot, (mo_coeff[0].T.conj(), x, orboa)) for x in v1ao[0]]
+        v1b = [reduce(numpy.dot, (mo_coeff[1].T.conj(), x, orbob)) for x in v1ao[1]]
+        v1mo = numpy.hstack((numpy.asarray(v1a).reshape(nset,-1),
+                             numpy.asarray(v1b).reshape(nset,-1)))
+        return v1mo.ravel()
+    return vind
 
 def solve_mo1(nmrobj, mo_energy=None, mo_coeff=None, mo_occ=None,
               h1=None, s1=None, with_cphf=None):
     if with_cphf is None:
         with_cphf = nmrobj.cphf
-    libxc = nmrobj._scf._numint.libxc
-    with_cphf = with_cphf and libxc.is_hybrid_xc(nmrobj._scf.xc)
+    mf = nmrobj._scf
+    if mo_coeff is None: mo_coeff = mf.mo_coeff
+    if mo_occ is None: mo_occ = mf.mo_occ
+    if with_cphf and not callable(with_cphf):
+        libxc = mf._numint.libxc
+        mgga = mf._numint._xc_type(mf.xc) == 'MGGA'
+        if mgga:
+            rks_nmr._check_tau_gauge(nmrobj.tau_gauge)
+        if libxc.is_hybrid_xc(mf.xc) or (mgga and nmrobj.tau_gauge == 'dobson'):
+            with_cphf = gen_vind(mf, mo_coeff, mo_occ, nmrobj.tau_gauge)
+        else:
+            with_cphf = False
     return uhf_nmr.solve_mo1(nmrobj, mo_energy, mo_coeff, mo_occ,
                              h1, s1, with_cphf)
 
 
 class NMR(uhf_nmr.NMR):
+    '''Shielding tensors (orbital part) with unrestricted Kohn-Sham DFT.
+    tau_gauge: see pyscf.prop.nmr.rks.NMR; applied to each spin.'''
+    def __init__(self, scf_method):
+        uhf_nmr.NMR.__init__(self, scf_method)
+        self.tau_gauge = 'dobson'
+        self._keys = self._keys.union(['tau_gauge'])
+
+    def dump_flags(self, verbose=None):
+        uhf_nmr.NMR.dump_flags(self, verbose)
+        if self._scf._numint._xc_type(self._scf.xc) == 'MGGA':
+            logger.info(self, 'gauge treatment of tau (meta-GGA) = %s', self.tau_gauge)
+        return self
+
     get_fock = get_fock
     solve_mo1 = solve_mo1
 
