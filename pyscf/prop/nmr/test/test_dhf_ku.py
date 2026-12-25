@@ -1,0 +1,132 @@
+"""Open-shell (Kramers-unrestricted) DHF: g, hyperfine tensors, shieldings."""
+import unittest
+
+import numpy as np
+from pyscf import gto, lib, scf
+from pyscf.data import nist
+from pyscf.prop import nmr
+from pyscf.prop.nmr import dhf_ku
+
+
+def nh2():
+    return gto.M(atom='N 0 0 0; H 0 0.8 0.6; H 0 -0.8 0.6', basis='sto-3g',
+                 spin=1, verbose=0)
+
+
+class TestOpenShellDHF(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.mol = nh2()
+        cls.obj = dhf_ku.PNMR(cls.mol)
+        cls.obj.verbose = 0
+        cls.obj.kernel()
+
+    def test_closed_shell_code_refuses(self):
+        with self.assertRaisesRegex(NotImplementedError, 'closed shells'):
+            nmr.DHF(self.obj.mfs[2]).kernel()
+
+    def test_references(self):
+        e = [mf.e_tot for mf in self.obj.mfs]
+        self.assertAlmostEqual(e[0], -54.85582951, 7)
+        # the energy does not depend on the direction of the magnetisation
+        self.assertLess(max(e) - min(e), 1e-7)
+        self.assertLess(abs(self.obj.directions - np.eye(3)).max(), 1e-2)
+
+    def test_g_tensor(self):
+        g = self.obj.g
+        self.assertLess(abs(g - np.diag(np.diag(g))).max(), 1e-6)
+        shift = (np.diag(g) - 2) * 1e6
+        self.assertTrue(np.allclose(shift, [-158.58, 3984.83, 310.09], atol=.05))
+
+    def test_linear_in_the_direction(self):
+        # a fourth determinant: its magnetisation, Zeeman and hyperfine
+        # expectation values are those of one direction e of the effective spin
+        mf = dhf_ku.reference(self.mol, np.ones(3))
+        e = np.linalg.solve(self.obj.spin_tensor, dhf_ku.magnetisation(mf))
+        self.assertAlmostEqual(np.linalg.norm(e), 1, 6)
+        self.assertGreater(e.min(), .5)
+        e1 = dhf_ku.zeeman_expectation(mf) * 4          # 2 / S
+        self.assertLess(abs(e1 - self.obj.g.dot(e)).max(), 1e-6)
+        a1 = dhf_ku.hyperfine_expectation(mf, 0) * 2    # 1 / S
+        self.assertLess(abs(a1 - e.dot(self.obj.hfc_reduced[0])).max(), 1e-5)
+        # the field that exerts no torque on it is along g^-T e, within the
+        # accuracy to which a determinant is a state of an effective spin
+        obj = dhf_ku._Response(mf)
+        obj.verbose = 0
+        f = obj.torque_free_response()[0]
+        ef = self.obj.g.T.dot(f)
+        self.assertLess(abs(ef / np.linalg.norm(ef) - e).max(), 5e-4)
+
+    def test_hyperfine(self):
+        a = self.obj.hfc
+        self.assertAlmostEqual(np.trace(a[0]) / 3, 56.9143, 3)
+        self.assertAlmostEqual(np.trace(a[1]) / 3, -111.8009, 3)
+
+    def test_soft_modes_and_solver(self):
+        obj = self.obj.response(2)._with_setup()
+        n = 2 * obj._shape[0] * obj._shape[1]
+        h = np.array([obj.hessian(v) for v in np.eye(n)]).T
+        self.assertLess(abs(h - h.T).max(), 1e-4)
+        w, v = np.linalg.eigh((h + h.T) / 2)
+        order = np.argsort(abs(w))
+        # two spin rotations cost no energy, the next rotation 0.09 hartree
+        self.assertLess(abs(w[order[1]]), 1e-6)
+        self.assertGreater(abs(w[order[2]]), .05)
+        modes, e = obj.soft_modes()
+        soft = v[:,order[:2]]
+        self.assertLess(abs(soft.dot(soft.T) - modes.dot(modes.T)).max(), 1e-3)
+        rhs, _ = obj.rhs()
+        torque = soft.T.dot(rhs.T)
+        # a field across the magnetisation turns it, a field along it does not
+        self.assertGreater(np.linalg.norm(torque[:,0]), .4)
+        self.assertGreater(np.linalg.norm(torque[:,1]), .4)
+        self.assertLess(np.linalg.norm(torque[:,2]), 1e-3)
+        keep = order[2:]
+        x_ref = v[:,keep].dot(v[:,keep].T.dot(rhs[1]) / w[keep])
+        x, res = obj.solve(rhs[1], modes)
+        self.assertLess(abs(x - x_ref).max(), 1e-6)
+
+    def test_orbital_shielding(self):
+        s = self.obj.sigma_orb
+        self.assertTrue(np.allclose(np.diag(s[0]), [307.863, -673.655, 130.716], atol=5e-3))
+        self.assertLess(abs(s[0] - np.diag(np.diag(s[0]))).max(), 2e-2)
+        for info in self.obj.info:
+            self.assertLess(max(abs(x) for x in info['soft_mode_energies']), 1e-6)
+            self.assertLess(info['residual_torque'], 1e-10)
+
+    def test_curie_term(self):
+        kt = nist.BOLTZMANN / nist.HARTREE2J * 298.15
+        ref = -.75 / (6 * kt) * nist.ALPHA**2 * 1e6 * np.einsum(
+            'bu,kuv->kbv', self.obj.g, self.obj.hfc_reduced)
+        self.assertLess(abs(ref - self.obj.sigma_curie).max(), 1e-8)
+        self.assertAlmostEqual(np.trace(self.obj.sigma_curie[0]) / 3, -20836.34, 1)
+        self.assertAlmostEqual(np.trace(self.obj.sigma_curie[1]) / 3, 2959.33, 1)
+
+    def test_nonrelativistic_limit(self):
+        # with 16 c the orbital part is the unrestricted Hartree-Fock shielding
+        uhf = scf.UHF(self.mol).run(conv_tol=1e-12)
+        ref = nmr.UHF(uhf)
+        ref.verbose = 0
+        ref = ref.kernel()
+        # PySCF 2.13-2.15 removes small-component functions by an overlap
+        # cutoff that scales with 1/c^2; switch it off where it exists
+        cut = {'remove_overlap_zero_eigenvalue': False} \
+            if hasattr(scf.hf, 'remove_overlap_zero_eigenvalue') else {}
+        with lib.temporary_env(lib.param, LIGHT_SPEED=lib.param.LIGHT_SPEED * 16), \
+                lib.temporary_env(scf.hf, **cut):
+            obj = dhf_ku.PNMR(self.mol)
+            obj.verbose = 0
+            obj.uhf = uhf
+            obj.kernel()
+        self.assertLess(abs(obj.sigma_orb - ref).max(), 2e-2)
+        self.assertLess(abs(obj.g - 2 * np.eye(3)).max(), 1e-4)
+
+    def test_density_response(self):
+        dm1, w = self.obj.density_response()
+        self.assertLess(abs(w - np.eye(3)).max(), 1e-2)
+        self.assertLess(abs(dm1 - dm1.conj().transpose(0, 2, 1)).max(), 1e-12)
+
+
+if __name__ == '__main__':
+    print('Tests for open-shell DHF magnetic properties')
+    unittest.main()

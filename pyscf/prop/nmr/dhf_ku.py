@@ -1,0 +1,440 @@
+#!/usr/bin/env python
+#
+# Licensed under the Apache License, Version 2.0 (the "License");
+# you may not use this file except in compliance with the License.
+# You may obtain a copy of the License at
+#
+#     http://www.apache.org/licenses/LICENSE-2.0
+#
+# Unless required by applicable law or agreed to in writing, software
+# distributed under the License is distributed on an "AS IS" BASIS,
+# WITHOUT WARRANTIES OR CONDITIONS OF ANY KIND, either express or implied.
+# See the License for the specific language governing permissions and
+# limitations under the License.
+#
+
+'''
+Open-shell (Kramers-unrestricted) Dirac-Hartree-Fock: g tensor, hyperfine
+tensors and NMR shieldings of paramagnetic molecules. Experimental.
+
+The ground level of a molecule with unpaired electrons is treated as an
+effective spin S. Three determinants are converged with the magnetisation
+along x, y and z. Their zero-field densities give the g tensor and the
+hyperfine tensors as expectation values. The shielding is
+
+    sigma(T) = sigma_orb - S(S+1)/(6 kT) g A' ,
+
+where A' is the hyperfine tensor without alpha^2 and the nuclear g factor, and sigma_orb is
+the linear response. A field perpendicular to the magnetisation of a
+determinant turns its spin at no cost in energy, which the second term
+already describes. So each determinant is used only with the one field
+direction that exerts no torque on it (close to its magnetisation), with the
+two spin-rotation modes removed from the response equations, and sigma_orb
+follows from the three results by linearity in the field.
+
+Limits: Hartree-Fock only; one Kramers-unrestricted determinant per
+direction (no orbital degeneracy); the zero-field splitting of S > 1/2 is
+neglected in the thermal average; Dirac-Coulomb with (SS|SS).
+
+Derivation and checks: "Magnetically induced currents of open-shell
+molecules at the relativistic level" (GIMIC project, 25 December 2026).
+'''
+
+from functools import reduce
+import numpy
+from scipy.sparse.linalg import LinearOperator, gmres
+from pyscf import lib, scf
+from pyscf.lib import logger
+from pyscf.data import nist
+from pyscf.data.gyro import get_nuc_g_factor
+from pyscf.prop.nmr import dhf as dhf_nmr
+
+PAULI = numpy.array([[[0, 1], [1, 0]], [[0, -1j], [1j, 0]], [[1, 0], [0, -1]]])
+KB_HARTREE = nist.BOLTZMANN / nist.HARTREE2J
+# Largest energy (hartree) accepted for a spin-rotation mode.
+SOFT_MODE_MAX = 1e-4
+
+
+def effective_spin(mol):
+    '''S of the high-spin determinant: half the number of unpaired electrons.'''
+    if mol.spin <= 0:
+        raise ValueError('An open-shell molecule (mol.spin > 0) is required')
+    return mol.spin * .5
+
+
+def magnetised_guess(mol, direction, uhf=None):
+    '''Four-component density matrix whose spin density is that of an
+    unrestricted Hartree-Fock calculation, quantised along direction.'''
+    u = numpy.asarray(direction, float)
+    u = u / numpy.linalg.norm(u)
+    if uhf is None:
+        uhf = scf.UHF(mol).run(conv_tol=1e-11, verbose=0)
+        if not uhf.converged:
+            raise RuntimeError('The unrestricted starting calculation did not converge')
+    da, db = uhf.make_rdm1()
+    su = numpy.einsum('x,xst->st', u, PAULI)
+    d = numpy.kron(numpy.eye(2), (da + db) * .5) + numpy.kron(su, (da - db) * .5)
+    c = numpy.vstack(mol.sph2spinor_coeff())
+    n2c = mol.nao_2c()
+    dm = numpy.zeros((n2c * 2, n2c * 2), complex)
+    dm[:n2c,:n2c] = reduce(numpy.dot, (c.conj().T, d, c))
+    return dm
+
+
+def reference(mol, direction, uhf=None, conv_tol=1e-12, conv_tol_grad=1e-8,
+              max_cycle=200, verbose=0):
+    '''Converged Kramers-unrestricted DHF determinant magnetised along
+    direction.'''
+    mf = scf.dhf.DHF(mol)
+    mf.conv_tol = conv_tol
+    mf.conv_tol_grad = conv_tol_grad
+    mf.max_cycle = max_cycle
+    mf.direct_scf_tol = min(mf.direct_scf_tol, 1e-15)
+    mf.verbose = verbose
+    mf.kernel(magnetised_guess(mol, direction, uhf))
+    if not mf.converged:
+        raise RuntimeError('DHF did not converge for the magnetisation along %s'
+                           % (direction,))
+    return mf
+
+
+def spin_matrices(mol):
+    '''Matrices of the four-component spin operator Sigma_x,y,z.'''
+    c = lib.param.LIGHT_SPEED
+    n2c = mol.nao_2c()
+    s = numpy.zeros((3, n2c * 2, n2c * 2), complex)
+    s[:,:n2c,:n2c] = mol.intor('int1e_sigma_spinor', comp=3)
+    s[:,n2c:,n2c:] = .25 / c**2 * mol.intor('int1e_spsigmasp_spinor', comp=3)
+    return s
+
+
+def magnetisation(mf, dm0=None):
+    '''<Sigma>: twice the spin expectation value of the determinant.'''
+    if dm0 is None:
+        dm0 = mf.make_rdm1()
+    return numpy.einsum('xij,ji->x', spin_matrices(mf.mol), dm0).real
+
+
+def zeeman_expectation(mf, gauge_orig=(0, 0, 0), dm0=None):
+    '''dE/dB_b of the determinant at zero field.'''
+    if dm0 is None:
+        dm0 = mf.make_rdm1()
+    log = logger.Logger(mf.stdout, logger.QUIET)
+    h10 = dhf_nmr.make_h10rkb(mf.mol, None, gauge_orig, False, log)
+    return numpy.einsum('xij,ji->x', h10, dm0).real
+
+
+def hyperfine_expectation(mf, atm_id, dm0=None):
+    '''dE/dmu_v of the determinant, in units of alpha^2, for the magnetic
+    moment mu of nucleus atm_id.'''
+    if dm0 is None:
+        dm0 = mf.make_rdm1()
+    mol = mf.mol
+    n2c = mol.nao_2c()
+    with mol.with_rinv_origin(mol.atom_coord(atm_id)):
+        t1 = mol.intor('int1e_sa01sp_spinor', 3)
+    h01 = numpy.zeros((3, n2c * 2, n2c * 2), complex)
+    h01[:,:n2c,n2c:] = .5 * t1
+    h01[:,n2c:,:n2c] = .5 * t1.conj().transpose(0, 2, 1)
+    return numpy.einsum('xij,ji->x', h01, dm0).real
+
+
+def unmix(directions, values):
+    '''values[i] were computed for the unit vectors directions[i] and depend
+    linearly on the direction. Returns the values for x, y, z.'''
+    m = numpy.asarray(directions, float)
+    return numpy.tensordot(numpy.linalg.inv(m), numpy.asarray(values), axes=1)
+
+
+class _Response(dhf_nmr.NMR):
+    '''Linear response of one Kramers-unrestricted determinant.'''
+
+    def _check_method(self, mf):
+        dhf_nmr._check_method(mf)
+
+    def _setup(self):
+        mf = self._scf
+        self._occ = mf.mo_occ > 0
+        self._vir = ~self._occ
+        dhf_nmr._spinor_masks(mf.mol, mf.mo_coeff, mf.mo_occ, mf.mo_energy)
+        self._gap = mf.mo_energy[self._vir][:,None] - mf.mo_energy[self._occ]
+        self._vind = self.gen_vind(mf, mf.mo_coeff, mf.mo_occ)
+        self._shape = (self._vir.sum(), self._occ.sum())
+
+    def _with_setup(self):
+        self._setup()
+        return self
+
+    def _pack(self, a):
+        return numpy.concatenate([a.real.ravel(), a.imag.ravel()])
+
+    def _unpack(self, v):
+        v = v.reshape(2, *self._shape)
+        mo1 = numpy.zeros((1, len(self._occ), self._shape[1]), complex)
+        mo1[0,self._vir] = v[0] + 1j * v[1]
+        return mo1
+
+    def hessian(self, v):
+        '''Orbital Hessian on the virtual-occupied rotations, stored as real
+        and imaginary parts. It is symmetric in this representation.'''
+        x = self._unpack(v)
+        v1 = self._vind(x).reshape(x.shape[1:])[self._vir]
+        return self._pack(self._gap * x[0,self._vir] + v1)
+
+    def solve(self, b, modes=None, tol=1e-10, max_cycle=200):
+        '''Solve hessian(x) = b in the complement of the orthonormal columns
+        of modes. Returns x and the relative residual.'''
+        dinv = self._pack((1 / self._gap) * (1 + 1j))
+
+        def proj(v):
+            if modes is None:
+                return v
+            return v - modes.dot(modes.T.dot(v))
+
+        def op(v):
+            y = dinv * proj(self.hessian(proj(v)))
+            if modes is not None:
+                y = y + modes.dot(modes.T.dot(v))
+            return y
+        n = b.size
+        aop = LinearOperator((n, n), dtype=float, matvec=op)
+        pb = proj(b)
+        norm = numpy.linalg.norm(pb)
+        if norm == 0:
+            return numpy.zeros(n), 0.
+        try:
+            x, info = gmres(aop, dinv * pb, rtol=tol, atol=0, restart=min(n, 100),
+                            maxiter=max_cycle)
+        except TypeError:  # SciPy < 1.12
+            x, info = gmres(aop, dinv * pb, tol=tol, atol=0, restart=min(n, 100),
+                            maxiter=max_cycle)
+        x = proj(x)
+        res = numpy.linalg.norm(dinv * (proj(self.hessian(x)) - pb)) / numpy.linalg.norm(dinv * pb)
+        return x, res
+
+    def soft_modes(self, tol=1e-8):
+        '''The two rotations of the magnetisation: orthonormal vectors (n, 2)
+        and their Hessian eigenvalues. Started from the spin rotations
+        -i/2 Sigma_v and refined to the near-null space of the Hessian.'''
+        mf = self._scf
+        c = mf.mo_coeff
+        co, cv = c[:,self._occ], c[:,self._vir]
+        # The four-component spin operator is not a symmetry: its matrix
+        # elements with negative-energy states are not part of the modes.
+        pos = (mf.mo_energy[self._vir] > -lib.param.LIGHT_SPEED**2)[:,None]
+        gen = [self._pack(-.5j * pos * reduce(numpy.dot, (cv.conj().T, s, co)))
+               for s in spin_matrices(mf.mol)]
+        u, sv, _ = numpy.linalg.svd(numpy.array(gen).T, full_matrices=False)
+        if sv[1] < 1e-3:
+            raise RuntimeError('No spin-rotation modes found: is this an open shell?')
+        modes = u[:,:2]
+        dinv = self._pack((1 / self._gap) * (1 + 1j))
+        for it in range(8):
+            hv = numpy.array([self.hessian(modes[:,k]) for k in range(2)]).T
+            w, r = numpy.linalg.eigh(modes.T.dot(hv))
+            modes, hv = modes.dot(r), hv.dot(r)
+            # residual in units of the orbital rotation it would cause
+            res = numpy.linalg.norm(dinv[:,None] * (hv - modes * w))
+            if res < tol:
+                break
+            # correction in the complement of the current vectors
+            # (Jacobi-Davidson with shift zero): well conditioned
+            vecs = [modes[:,k] + self.solve(-hv[:,k], modes, tol=1e-4)[0]
+                    for k in range(2)]
+            modes, _ = numpy.linalg.qr(numpy.array(vecs).T)
+        else:
+            raise RuntimeError('Spin-rotation modes not converged: residual %.1e' % res)
+        if abs(w).max() > SOFT_MODE_MAX:
+            raise RuntimeError('Spin-rotation modes not found: lowest Hessian '
+                               'values %s hartree' % w)
+        return modes, w
+
+    def rhs(self):
+        '''Right-hand sides for the field along x, y, z and the fixed
+        occupied-occupied parts of the first-order orbitals.'''
+        mf = self._scf
+        c = mf.mo_coeff
+        co = c[:,self._occ]
+        dm0 = mf.make_rdm1()
+        h1 = lib.einsum('xpq,pi,qj->xij', self.get_fock(dm0), c.conj(), co)
+        s1 = lib.einsum('xpq,pi,qj->xij', self.get_ovlp(mf.mol), c.conj(), co)
+        hs = h1 - s1 * mf.mo_energy[self._occ]
+        occ_part = numpy.zeros_like(h1)
+        occ_part[:,self._occ] = -.5 * s1[:,self._occ]
+        v1 = self._vind(occ_part).reshape(h1.shape)
+        rhs = numpy.array([self._pack(-(hs[b,self._vir] + v1[b,self._vir]))
+                           for b in range(3)])
+        return rhs, occ_part
+
+    def torque_free_response(self, tol=1e-10, max_cycle=200):
+        '''First-order orbitals for the one field direction f that exerts no
+        torque on the magnetisation of this determinant. For that direction
+        the response contains no rotation of the spin, which belongs to the
+        temperature-dependent part. Returns f (unit vector, close to the
+        magnetisation), mo1 with shape (nmo, nocc) and diagnostics.'''
+        self._setup()
+        modes, w = self.soft_modes()
+        rhs, occ_part = self.rhs()
+        torque = modes.T.dot(rhs.T)                    # (2 modes, 3 field directions)
+        _, sv, vt = numpy.linalg.svd(torque)
+        f = vt[2]
+        m = magnetisation(self._scf)
+        if f.dot(m) < 0:
+            f = -f
+        b = f.dot(rhs)
+        x, res = self.solve(b, modes, tol, max_cycle)
+        if not res < max(tol, 1e-12) * 1e3:
+            raise RuntimeError('Open-shell response not converged: relative '
+                               'residual %.1e' % res)
+        mo1 = self._unpack(x)[0] + numpy.einsum('x,xpi->pi', f, occ_part)
+        info = {'soft_mode_energies': w.tolist(),
+                'torque_singular_values': sv.tolist(),
+                'residual_torque': float(numpy.linalg.norm(modes.T.dot(b))),
+                'field': f.tolist(),
+                'relative_residual': float(res)}
+        return f, mo1, info
+
+    def shielding(self, f, mo1):
+        '''sigma[K, moment] in ppm for the field direction f.'''
+        mf = self._scf
+        mo10 = numpy.zeros((3,) + mo1.shape, complex)
+        mo10[0] = mo1
+        unit_ppm = nist.ALPHA**2 * 1e6
+        dia = self.dia(dm0=mf.make_rdm1(), gauge_orig=self.gauge_orig)
+        para = dhf_nmr.para(self.mol, mo10, mf.mo_coeff, mf.mo_occ,
+                            self.shielding_nuc, mf.mo_energy)[0]
+        return (numpy.einsum('b,kbv->kv', f, dia) + para[:,0]) * unit_ppm
+
+    def density_response(self, mo1):
+        '''dD/dB for the first-order orbitals mo1 of one field direction.'''
+        c = self._scf.mo_coeff
+        d = reduce(numpy.dot, (c, mo1, c[:,self._occ].conj().T))
+        return d + d.conj().T
+
+
+class PNMR(lib.StreamObject):
+    '''g tensor, hyperfine tensors and shieldings of an open-shell molecule
+    from three Kramers-unrestricted DHF determinants.
+
+    Attributes after kernel():
+        mfs           the determinants magnetised along x, y, z
+        directions    directions of their effective spins
+        spin_tensor   [k, u]: <Sigma_k> of the state with effective spin along u
+        g             g[b, u]: field direction b, effective-spin direction u
+        hfc_reduced   [K, u, v]: hyperfine tensor of nucleus K without
+                      alpha^2 and the nuclear g factor (spin u, moment v)
+        hfc           the same in MHz
+        sigma_orb     [K, b, v] in ppm (field b, moment v), as in nmr.DHF
+        sigma_curie   [K, b, v] in ppm at the temperature
+        fields        fields[i]: field direction used with determinant i
+        mo1, info     first-order orbitals of determinant i for fields[i], diagnostics
+    '''
+
+    def __init__(self, mol, temperature=298.15):
+        self.mol = mol
+        self.verbose = mol.verbose
+        self.stdout = mol.stdout
+        self.temperature = temperature
+        self.mb = 'RMB'
+        self.gauge_orig = None       # None: London orbitals
+        self.conv_tol = 1e-10
+        self.max_cycle_cphf = 200
+        self.scf_conv_tol = 1e-12
+        self.scf_conv_tol_grad = 1e-8
+        self.uhf = None              # optional converged UHF used as the start
+        self.mfs = None
+        self._keys = set(self.__dict__.keys())
+
+    def build_references(self):
+        if self.mfs is None:
+            uhf = self.uhf
+            if uhf is None:
+                uhf = scf.UHF(self.mol).run(conv_tol=1e-11, verbose=0)
+                if not uhf.converged:
+                    raise RuntimeError('The unrestricted starting calculation did not converge')
+            self.mfs = [reference(self.mol, u, uhf, self.scf_conv_tol,
+                                  self.scf_conv_tol_grad) for u in numpy.eye(3)]
+        dirs = []
+        self._sigma = numpy.array([magnetisation(mf) for mf in self.mfs])
+        for k, m in enumerate(self._sigma):
+            m = m / numpy.linalg.norm(m)
+            if m[k] < .99:
+                raise RuntimeError('Determinant %d is magnetised along %s' % (k, m))
+            dirs.append(m)
+        self.directions = numpy.array(dirs)
+        return self.mfs
+
+    def zero_field(self, directions=None):
+        '''g and hyperfine tensors from the zero-field densities.
+
+        directions[i] is the direction of the effective spin of determinant
+        i; by default that of its magnetisation <Sigma>. This corrects a
+        determinant whose magnetisation drifted from its axis during the SCF
+        iterations (the energy does not depend on the direction). In a
+        molecule without symmetry <Sigma> is parallel to the effective spin
+        only up to terms of second order in the fine-structure constant.'''
+        mol = self.mol
+        s = effective_spin(mol)
+        self.build_references()
+        if directions is not None:
+            self.directions = numpy.asarray(directions)
+        orig = (0, 0, 0) if self.gauge_orig is None else self.gauge_orig
+        # mu_B = 1/2: E1 = 1/2 B g S
+        self._e1 = numpy.array([zeeman_expectation(mf, orig) for mf in self.mfs])
+        self.g = unmix(self.directions, self._e1).T * (2 / s)
+        # <Sigma>[k] = sum_u spin_tensor[k, u] e_u for the effective spin along e
+        self.spin_tensor = unmix(self.directions, self._sigma).T
+        a1 = [[hyperfine_expectation(mf, k) for k in range(mol.natm)] for mf in self.mfs]
+        self.hfc_reduced = unmix(self.directions, a1).transpose(1, 0, 2) / s
+        au2mhz = nist.HARTREE2J / nist.PLANCK * 1e-6
+        nuc_mag = .5 * nist.E_MASS / nist.PROTON_MASS
+        fac = numpy.array([get_nuc_g_factor(mol.atom_symbol(k)) for k in range(mol.natm)])
+        self.hfc = self.hfc_reduced * (fac * nuc_mag * nist.ALPHA**2 * au2mhz)[:,None,None]
+        return self.g, self.hfc
+
+    def response(self, b):
+        obj = _Response(self.mfs[b])
+        obj.mb = self.mb
+        obj.gauge_orig = self.gauge_orig
+        obj.verbose = logger.QUIET
+        return obj
+
+    def kernel(self):
+        mol = self.mol
+        log = logger.new_logger(self, self.verbose)
+        s = effective_spin(mol)
+        self.zero_field()
+        self.mo1, self.info, fields, cols = [], [], [], []
+        for i in range(3):
+            obj = self.response(i)
+            f, mo1, info = obj.torque_free_response(self.conv_tol, self.max_cycle_cphf)
+            cols.append(obj.shielding(f, mo1))
+            fields.append(f)
+            self.mo1.append(mo1)
+            self.info.append(info)
+            log.debug('reference %d: field %s soft modes %s residual %.1e', i, f,
+                      info['soft_mode_energies'], info['relative_residual'])
+        # fields[i] is the field direction used with determinant i; the
+        # response is linear in the field
+        self.fields = numpy.array(fields)
+        self.sigma_orb = unmix(self.fields, cols).transpose(1, 0, 2)
+        kt = KB_HARTREE * self.temperature
+        self.sigma_curie = (-s * (s + 1) / (6 * kt) * nist.ALPHA**2 * 1e6
+                            * numpy.einsum('bu,kuv->kbv', self.g, self.hfc_reduced))
+        self.sigma = self.sigma_orb + self.sigma_curie
+        if self.verbose >= logger.NOTE:
+            log.note('g tensor [field, spin]\n%s', self.g)
+            for k in range(mol.natm):
+                log.note('atom %d %s: A_iso %.4f MHz, sigma_orb %.4f, Curie %.4f, total %.4f ppm (%.2f K)',
+                         k, mol.atom_symbol(k), numpy.trace(self.hfc[k]) / 3,
+                         numpy.trace(self.sigma_orb[k]) / 3, numpy.trace(self.sigma_curie[k]) / 3,
+                         numpy.trace(self.sigma[k]) / 3, self.temperature)
+        return self.sigma
+
+    def density_response(self):
+        '''dD/dB_x,y,z in the four-component AO basis, combined linearly from
+        the responses of the three determinants, and the weights
+        w[b, i] = (F^-1)[b, i] with which determinant i enters column b.'''
+        winv = numpy.linalg.inv(self.fields)
+        d = [self.response(i)._with_setup().density_response(self.mo1[i]) for i in range(3)]
+        return numpy.tensordot(winv, numpy.array(d), axes=1), winv

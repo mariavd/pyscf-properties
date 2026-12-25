@@ -586,6 +586,7 @@ class NMR(dhf_nmr.NMR):
 
     def _check_method(self, mf):
         _check_method(mf)
+        dhf_nmr._check_closed_shell(mf)
         _spin_sign(self.spin_density)
         _check_tau_gauge(self.tau_gauge)
 

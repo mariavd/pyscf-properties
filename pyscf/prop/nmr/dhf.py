@@ -64,6 +64,15 @@ def _check_method(mf):
     _check_hamiltonian(mf)
 
 
+def _check_closed_shell(mf):
+    # The response of an open-shell determinant to a field perpendicular to
+    # its magnetisation diverges (spin rotation costs no energy).
+    mol = mf.mol
+    if mol.spin != 0 or mol.nelectron % 2:
+        raise NotImplementedError('nmr.DHF and nmr.DKS are for closed shells. '
+                                  'Open shells: pyscf.prop.nmr.dhf_ku.PNMR.')
+
+
 def _check_scf_tolerance(nmrobj, mf):
     # Shieldings are linear in the orbital error. With PySCF's default DHF
     # thresholds (conv_tol=1e-9, gradient ~3e-5) tensor elements of bent
@@ -483,6 +492,7 @@ class NMR(rhf_nmr.NMR):
 
     def _check_method(self, mf):
         _check_method(mf)
+        _check_closed_shell(mf)
 
     def gen_vind(self, mf, mo_coeff, mo_occ):
         return gen_vind(mf, mo_coeff, mo_occ)
