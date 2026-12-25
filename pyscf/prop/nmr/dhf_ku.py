@@ -92,6 +92,12 @@ def reference(mol, direction, uhf=None, conv_tol=1e-12, conv_tol_grad=1e-8,
     mf.direct_scf_tol = min(mf.direct_scf_tol, 1e-15)
     mf.verbose = verbose
     mf.kernel(magnetised_guess(mol, direction, uhf))
+    if mf.mo_coeff.shape[1] != mf.mo_coeff.shape[0]:
+        raise RuntimeError(
+            'DHF removed %d of %d spinors by its overlap cutoff, which breaks '
+            'the kinetic balance (PySCF 2.13-2.15). Use a PySCF with the fix, '
+            'or set pyscf.scf.hf.remove_overlap_zero_eigenvalue = False.'
+            % (mf.mo_coeff.shape[0] - mf.mo_coeff.shape[1], mf.mo_coeff.shape[0]))
     if not mf.converged:
         raise RuntimeError('DHF did not converge for the magnetisation along %s'
                            % (direction,))
@@ -317,7 +323,8 @@ class PNMR(lib.StreamObject):
     from three Kramers-unrestricted DHF determinants.
 
     Attributes after kernel():
-        mfs           the determinants magnetised along x, y, z
+        mfs           three determinants with orthogonal magnetisations
+        reference_axes  the directions asked for (rows)
         directions    directions of their effective spins
         spin_tensor   [k, u]: <Sigma_k> of the state with effective spin along u
         g             g[b, u]: field direction b, effective-spin direction u
@@ -342,26 +349,64 @@ class PNMR(lib.StreamObject):
         self.scf_conv_tol = 1e-12
         self.scf_conv_tol_grad = 1e-8
         self.uhf = None              # optional converged UHF used as the start
+        self.axes = 'principal'      # magnetisation directions of the determinants
         self.mfs = None
         self._keys = set(self.__dict__.keys())
 
+    def _references_along(self, axes, uhf):
+        mfs = [reference(self.mol, u, uhf, self.scf_conv_tol,
+                         self.scf_conv_tol_grad) for u in axes]
+        sigma = numpy.array([magnetisation(mf) for mf in mfs])
+        dirs = sigma / numpy.linalg.norm(sigma, axis=1)[:,None]
+        for k in range(3):
+            if dirs[k].dot(axes[k]) < .99:
+                raise RuntimeError('Determinant %d is magnetised along %s, not %s'
+                                   % (k, dirs[k], axes[k]))
+        return mfs, sigma, dirs
+
     def build_references(self):
+        '''Three determinants with orthogonal magnetisations. With
+        axes='principal' (default) these are the principal axes of g g^T,
+        found from a first set along x, y, z: the results then do not depend
+        on the orientation of the molecule. axes='lab' keeps x, y, z; a 3x3
+        array gives the directions as rows.'''
         if self.mfs is None:
             uhf = self.uhf
             if uhf is None:
                 uhf = scf.UHF(self.mol).run(conv_tol=1e-11, verbose=0)
                 if not uhf.converged:
                     raise RuntimeError('The unrestricted starting calculation did not converge')
-            self.mfs = [reference(self.mol, u, uhf, self.scf_conv_tol,
-                                  self.scf_conv_tol_grad) for u in numpy.eye(3)]
-        dirs = []
+            orig = (0, 0, 0) if self.gauge_orig is None else self.gauge_orig
+            if isinstance(self.axes, str):
+                if self.axes not in ('principal', 'lab'):
+                    raise ValueError("axes must be 'principal', 'lab' or three directions")
+                axes = numpy.eye(3)
+            else:
+                axes = numpy.asarray(self.axes, float)
+                axes = axes / numpy.linalg.norm(axes, axis=1)[:,None]
+            mfs, sigma, dirs = self._references_along(axes, uhf)
+            for it in range(4 if (isinstance(self.axes, str) and
+                                  self.axes == 'principal') else 0):
+                e1 = unmix(dirs, [zeeman_expectation(mf, orig) for mf in mfs]).T
+                w, v = numpy.linalg.eigh(e1.dot(e1.T))
+                # nearest to the present axes, so that a molecule in its
+                # principal axes keeps its determinants
+                order = sorted(range(3), key=lambda k: -abs(axes.dot(v[:,k])).max())
+                new = numpy.zeros((3, 3))
+                for k in order:
+                    free = [i for i in range(3) if not new[i].any()]
+                    i = max(free, key=lambda i: abs(axes[i].dot(v[:,k])))
+                    new[i] = v[:,k] * numpy.sign(axes[i].dot(v[:,k]))
+                change = abs(new - axes).max()
+                # degenerate principal values leave the axes arbitrary
+                gap = min(w[1] - w[0], w[2] - w[1]) / w[2]
+                if change < 1e-6 or gap < 1e-9:
+                    break
+                mfs, sigma, dirs = self._references_along(new, uhf)
+                axes = new
+            self.mfs, self.reference_axes = mfs, axes
         self._sigma = numpy.array([magnetisation(mf) for mf in self.mfs])
-        for k, m in enumerate(self._sigma):
-            m = m / numpy.linalg.norm(m)
-            if m[k] < .99:
-                raise RuntimeError('Determinant %d is magnetised along %s' % (k, m))
-            dirs.append(m)
-        self.directions = numpy.array(dirs)
+        self.directions = self._sigma / numpy.linalg.norm(self._sigma, axis=1)[:,None]
         return self.mfs
 
     def zero_field(self, directions=None):

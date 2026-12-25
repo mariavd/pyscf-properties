@@ -121,6 +121,31 @@ class TestOpenShellDHF(unittest.TestCase):
         self.assertLess(abs(obj.sigma_orb - ref).max(), 2e-2)
         self.assertLess(abs(obj.g - 2 * np.eye(3)).max(), 1e-4)
 
+    def test_rotated_molecule(self):
+        # the determinants are magnetised along the principal axes of
+        # g g^T, so all tensors turn with the molecule
+        c, s = np.cos(0.7), np.sin(0.7)
+        r = np.array([[c, -s, 0], [s, c, 0], [0, 0, 1.]]).dot(
+            np.array([[1., 0, 0], [0, c, s], [0, -s, c]]))
+        mol = self.mol.copy()
+        mol.set_geom_(self.mol.atom_coords().dot(r.T), unit='Bohr')
+        obj = dhf_ku.PNMR(mol)
+        obj.verbose = 0
+        obj.kernel()
+        ref = self.obj
+        self.assertGreater(abs(obj.reference_axes - np.eye(3)).max(), 0.1)
+        self.assertLess(abs(obj.g - r.dot(ref.g).dot(r.T)).max(), 1e-7)
+        for k in range(mol.natm):
+            self.assertLess(abs(obj.hfc[k] - r.dot(ref.hfc[k]).dot(r.T)).max(), 1e-5)
+            self.assertLess(abs(obj.sigma_orb[k] - r.dot(ref.sigma_orb[k]).dot(r.T)).max(), 1e-3)
+            self.assertLess(abs(obj.sigma_curie[k] - r.dot(ref.sigma_curie[k]).dot(r.T)).max(), 1e-2)
+        # along x, y, z instead, the error is of the order of 1e-5 in g
+        lab = dhf_ku.PNMR(mol)
+        lab.verbose = 0
+        lab.axes = 'lab'
+        lab.zero_field()
+        self.assertLess(abs(lab.g - obj.g).max(), 2e-4)
+
     def test_density_response(self):
         dm1, w = self.obj.density_response()
         self.assertLess(abs(w - np.eye(3)).max(), 1e-2)
