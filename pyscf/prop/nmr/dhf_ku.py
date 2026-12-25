@@ -95,16 +95,65 @@ def magnetised_guess(mol, direction, uhf=None):
     return dm
 
 
+class SpinRotationConvergence:
+    '''Convergence test for the SCF iterations of a magnetised determinant.
+
+    In mean-field theory the energy depends a little on the direction of the
+    magnetisation (1e-8 hartree in NH2), so that away from the stationary
+    directions the orbital gradient keeps a component that turns the spin,
+    and the iterations go on turning it slowly. The test is therefore on the
+    gradient without the rotations by the spin operator, which removes most
+    of that component: the energy change is below conv_tol and that gradient
+    is below conv_tol_grad, or it is below 30 conv_tol_grad and has stopped
+    falling. The gradient outside the two soft rotations themselves is
+    reported by _Response.torque_free_response.
+
+    spin(cv, co, e_vir) returns the virtual-occupied blocks of Sigma_x,y,z.
+    '''
+    def __init__(self, spin, conv_tol, conv_tol_grad):
+        self.spin, self.conv_tol, self.conv_tol_grad = spin, conv_tol, conv_tol_grad
+        self.history = []
+        self.stalled = False
+
+    def __call__(self, envs):
+        c, occ = envs['mo_coeff'], envs['mo_occ'] > 0
+        co, cv = c[:,occ], c[:,~occ]
+
+        def pack(x):
+            return numpy.concatenate([x.real.ravel(), x.imag.ravel()])
+        rot = numpy.array([pack(-.5j * x) for x in self.spin(cv, co, envs['mo_energy'][~occ])]).T
+        g = pack(reduce(numpy.dot, (cv.conj().T, envs['fock'], co)))
+        g = numpy.linalg.norm(g - rot.dot(numpy.linalg.lstsq(rot, g, rcond=1e-6)[0]))
+        self.history.append(g)
+        if abs(envs['e_tot'] - envs['last_hf_e']) >= self.conv_tol:
+            return False
+        if g < self.conv_tol_grad:
+            return True
+        last = self.history[-4:]
+        if (len(last) == 4 and max(last) < 30 * self.conv_tol_grad
+                and min(last) > .8 * max(last)):
+            self.stalled = True
+        # PySCF asks once more after the last diagonalisation
+        return self.stalled and g < 30 * self.conv_tol_grad
+
+
 def reference(mol, direction, uhf=None, conv_tol=1e-12, conv_tol_grad=1e-8,
               max_cycle=200, verbose=0):
     '''Converged Kramers-unrestricted DHF determinant magnetised along
-    direction.'''
+    direction. For conv_tol_grad see SpinRotationConvergence.'''
     mf = scf.dhf.DHF(mol)
     mf.conv_tol = conv_tol
     mf.conv_tol_grad = conv_tol_grad
     mf.max_cycle = max_cycle
     mf.direct_scf_tol = min(mf.direct_scf_tol, 1e-15)
     mf.verbose = verbose
+    sigma = spin_matrices(mol)
+
+    def spin(cv, co, e_vir):
+        # without the negative-energy states, see _Response._spin_rotations
+        pos = (e_vir > -lib.param.LIGHT_SPEED**2)[:,None]
+        return [pos * reduce(numpy.dot, (cv.conj().T, x, co)) for x in sigma]
+    mf.check_convergence = SpinRotationConvergence(spin, conv_tol, conv_tol_grad)
     mf.kernel(magnetised_guess(mol, direction, uhf))
     if mf.mo_coeff.shape[1] != mf.mo_coeff.shape[0]:
         raise RuntimeError(
@@ -363,18 +412,29 @@ class _Response(dhf_nmr.NMR):
         res = numpy.linalg.norm(dinv * (proj(self.hessian(x)) - pb)) / numpy.linalg.norm(dinv * pb)
         return x, res
 
-    def soft_modes(self, tol=1e-8):
-        '''The two rotations of the magnetisation: orthonormal vectors (n, 2)
-        and their Hessian eigenvalues. Started from the spin rotations
-        -i/2 Sigma_v and refined to the near-null space of the Hessian.'''
+    def _spin_rotations(self):
+        '''Virtual-occupied blocks of the generators -i/2 Sigma_v of the
+        rotations of the spin, the starting vectors of soft_modes.'''
         mf = self._scf
         c = mf.mo_coeff
         co, cv = c[:,self._occ], c[:,self._vir]
         # The four-component spin operator is not a symmetry: its matrix
         # elements with negative-energy states are not part of the modes.
         pos = (mf.mo_energy[self._vir] > -lib.param.LIGHT_SPEED**2)[:,None]
-        gen = [self._pack(-.5j * pos * reduce(numpy.dot, (cv.conj().T, s, co)))
-               for s in spin_matrices(mf.mol)]
+        return [-.5j * pos * reduce(numpy.dot, (cv.conj().T, s, co))
+                for s in spin_matrices(mf.mol)]
+
+    def _magnetisation(self):
+        return magnetisation(self._scf)
+
+    def _ket_derivative_overlap(self, origin):
+        return ket_derivative_overlap(self.mol, self.mb, origin)
+
+    def soft_modes(self, tol=1e-8):
+        '''The two rotations of the magnetisation: orthonormal vectors (n, 2)
+        and their Hessian eigenvalues. Started from the spin rotations
+        -i/2 Sigma_v and refined to the near-null space of the Hessian.'''
+        gen = [self._pack(x) for x in self._spin_rotations()]
         u, sv, _ = numpy.linalg.svd(numpy.array(gen).T, full_matrices=False)
         if sv[1] < 1e-3:
             raise RuntimeError('No spin-rotation modes found: is this an open shell?')
@@ -426,10 +486,19 @@ class _Response(dhf_nmr.NMR):
         self._setup()
         modes, w = self.soft_modes()
         rhs, occ_part = self.rhs()
+        # what is left of the SCF gradient outside the two soft rotations
+        mf = self._scf
+        grad = self._pack(reduce(numpy.dot, (mf.mo_coeff[:,self._vir].conj().T, mf.get_fock(),
+                                             mf.mo_coeff[:,self._occ])))
+        grad_soft = numpy.linalg.norm(modes.T.dot(grad))
+        grad_rest = numpy.linalg.norm(grad - modes.dot(modes.T.dot(grad)))
+        if grad_rest > 1e-6:
+            raise RuntimeError('The determinant is not converged: orbital gradient %.1e '
+                               'outside the spin rotations' % grad_rest)
         torque = modes.T.dot(rhs.T)                    # (2 modes, 3 field directions)
         _, sv, vt = numpy.linalg.svd(torque)
         f = vt[2]
-        m = magnetisation(self._scf)
+        m = self._magnetisation()
         if f.dot(m) < 0:
             f = -f
         b = f.dot(rhs)
@@ -444,15 +513,16 @@ class _Response(dhf_nmr.NMR):
             origin = self.rotation_origin
             if origin is None:
                 origin = nuclear_charge_centre(self.mol)
-            t = lib.einsum('xpq,pa,qi->xai',
-                           ket_derivative_overlap(self.mol, self.mb, origin),
+            t = lib.einsum('xpq,pa,qi->xai', self._ket_derivative_overlap(origin),
                            c[:,self._vir].conj(), c[:,self._occ])
             x = x - modes.dot(modes.T.dot(self._pack(numpy.einsum('x,xai->ai', f, t))))
         if not res < max(tol, 1e-12) * 1e3:
             raise RuntimeError('Open-shell response not converged: relative '
                                'residual %.1e' % res)
         mo1 = self._unpack(x)[0] + numpy.einsum('x,xpi->pi', f, occ_part)
-        info = {'soft_mode_energies': w.tolist(),
+        info = {'scf_gradient_spin_rotation': float(grad_soft),
+                'scf_gradient_rest': float(grad_rest),
+                'soft_mode_energies': w.tolist(),
                 'torque_singular_values': sv.tolist(),
                 'residual_torque': float(numpy.linalg.norm(modes.T.dot(b))),
                 'field': f.tolist(),
@@ -506,16 +576,22 @@ class PNMR(lib.StreamObject):
         self.conv_tol = 1e-10
         self.max_cycle_cphf = 200
         self.scf_conv_tol = 1e-12
-        self.scf_conv_tol_grad = 1e-8
+        self.scf_conv_tol_grad = 1e-8     # see SpinRotationConvergence
         self.uhf = None              # optional converged UHF used as the start
         self.axes = 'principal'      # magnetisation directions of the determinants
         self.mfs = None
         self._keys = set(self.__dict__.keys())
 
+    def _reference(self, direction, uhf):
+        return reference(self.mol, direction, uhf, self.scf_conv_tol,
+                         self.scf_conv_tol_grad)
+
+    def _magnetisation(self, mf):
+        return magnetisation(mf)
+
     def _references_along(self, axes, uhf):
-        mfs = [reference(self.mol, u, uhf, self.scf_conv_tol,
-                         self.scf_conv_tol_grad) for u in axes]
-        sigma = numpy.array([magnetisation(mf) for mf in mfs])
+        mfs = [self._reference(u, uhf) for u in axes]
+        sigma = numpy.array([self._magnetisation(mf) for mf in mfs])
         dirs = sigma / numpy.linalg.norm(sigma, axis=1)[:,None]
         for k in range(3):
             if dirs[k].dot(axes[k]) < .99:
@@ -564,7 +640,7 @@ class PNMR(lib.StreamObject):
                 mfs, sigma, dirs = self._references_along(new, uhf)
                 axes = new
             self.mfs, self.reference_axes = mfs, axes
-        self._sigma = numpy.array([magnetisation(mf) for mf in self.mfs])
+        self._sigma = numpy.array([self._magnetisation(mf) for mf in self.mfs])
         self.directions = self._sigma / numpy.linalg.norm(self._sigma, axis=1)[:,None]
         return self.mfs
 
@@ -588,13 +664,18 @@ class PNMR(lib.StreamObject):
         self.g = unmix(self.directions, self._e1).T * (2 / s)
         # <Sigma>[k] = sum_u spin_tensor[k, u] e_u for the effective spin along e
         self.spin_tensor = unmix(self.directions, self._sigma).T
+        return self.g, self._hyperfine()
+
+    def _hyperfine(self):
+        mol = self.mol
+        s = effective_spin(mol)
         a1 = [[hyperfine_expectation(mf, k) for k in range(mol.natm)] for mf in self.mfs]
         self.hfc_reduced = unmix(self.directions, a1).transpose(1, 0, 2) / s
         au2mhz = nist.HARTREE2J / nist.PLANCK * 1e-6
         nuc_mag = .5 * nist.E_MASS / nist.PROTON_MASS
         fac = numpy.array([get_nuc_g_factor(mol.atom_symbol(k)) for k in range(mol.natm)])
         self.hfc = self.hfc_reduced * (fac * nuc_mag * nist.ALPHA**2 * au2mhz)[:,None,None]
-        return self.g, self.hfc
+        return self.hfc
 
     def response(self, b):
         return self._response(self.mfs[b])

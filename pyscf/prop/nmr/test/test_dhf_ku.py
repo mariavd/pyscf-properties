@@ -53,7 +53,11 @@ class TestOpenShellDHF(unittest.TestCase):
         # accuracy to which a determinant is a state of an effective spin
         obj = dhf_ku._Response(mf)
         obj.verbose = 0
-        f = obj.torque_free_response()[0]
+        f, _, info = obj.torque_free_response()
+        # away from the principal axes the iterations end with a gradient
+        # that turns the spin, and nothing else
+        self.assertLess(info['scf_gradient_rest'], 1e-7)
+        self.assertLess(info['scf_gradient_spin_rotation'], 1e-6)
         ef = self.obj.g.T.dot(f)
         self.assertLess(abs(ef / np.linalg.norm(ef) - e).max(), 5e-4)
 
