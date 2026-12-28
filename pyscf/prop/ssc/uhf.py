@@ -149,7 +149,7 @@ def solve_mo1_fc(sscobj, h1):
     nvira = orbva.shape[1]
     noccb = orbob.shape[1]
     nvirb = orbvb.shape[1]
-    vresp = mf.gen_response(with_j=False, hermi=1)
+    vresp = mf.gen_response(with_j=True, hermi=1)
 
     if ZZ_ONLY:
         # To make UHF/UKS and RHF/RKS code consistent, only z-component is
