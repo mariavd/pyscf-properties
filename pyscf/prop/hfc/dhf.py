@@ -35,8 +35,8 @@ warnings.warn('Module HFC is under testing')
 # TODO: 3 SCF for sx, sy, sz
 
 def make_h01(mol, atm_id):
-    mol.set_rinv_origin(mol.atom_coord(atm_id))
-    t1 = mol.intor('int1e_sa01sp_spinor', 3)
+    with mol.with_rinv_origin(mol.atom_coord(atm_id)):
+        t1 = mol.intor('int1e_sa01sp_spinor', 3)
     n2c = t1.shape[2]
     n4c = n2c * 2
     h1 = numpy.zeros((3, n4c, n4c), complex)
@@ -70,7 +70,7 @@ def kernel(hfcobj, with_gaunt=False, verbose=None):
         fac = nist.ALPHA**2 * nuc_gyro * e_gyro * au2MHz
         #logger.debug('factor (MHz) %s', fac)
 
-        h01 = make_h01(mol, 0)
+        h01 = make_h01(mol, atm_id)
         mo_occ = mf.mo_occ
         mo_coeff = mf.mo_coeff
         if 0:
