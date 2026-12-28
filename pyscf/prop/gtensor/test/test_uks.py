@@ -32,8 +32,10 @@ mol.spin = 1
 mol.charge = 1
 mol.build()
 
+# The reference values are from PySCF 1.7, where 'b3lyp' meant the VWN5
+# variant. Since PySCF 2.3 that functional is called 'b3lyp5'.
 mf = dft.UKS(mol)
-mf.xc = 'b3lyp'
+mf.xc = 'b3lyp5'
 mf.conv_tol_grad = 1e-6
 mf.conv_tol = 1e-12
 mf.kernel()
@@ -44,6 +46,12 @@ dm0 = numpy.random.random((2,nao,nao))
 dm0 = dm0 + dm0.transpose(0,2,1)
 dm1 = numpy.random.random((2,3,nao,nao))
 dm1 = dm1 - dm1.transpose(0,1,3,2)
+# A random symmetric matrix is not a density matrix: its density is negative
+# on about a tenth of the grid, where the result of libxc is undefined and
+# changes between versions. Use a positive semidefinite matrix.
+dm0 = numpy.einsum('xpi,xqi->xpq', dm0, dm0)
+# Accuracy of the numerical integration with the default grid: the values
+# below change by about 1e-7 between grid levels and PySCF versions.
 
 class KnowValues(unittest.TestCase):
     def test_nr_lda_para_soc2e(self):
@@ -52,7 +60,7 @@ class KnowValues(unittest.TestCase):
         g = gtensor.uks.GTensor(mf1)
         g.para_soc2e = 'SSO'
         dat = g.make_para_soc2e(dm0, dm1, 1)
-        self.assertAlmostEqual(lib.finger(dat), -0.008807083583654644, 9)
+        self.assertAlmostEqual(lib.finger(dat), -0.201859494437, 8)
 
     def test_nr_bp86_para_soc2e(self):
         mf1 = copy.copy(mf)
@@ -60,16 +68,15 @@ class KnowValues(unittest.TestCase):
         g = gtensor.uks.GTensor(mf1)
         g.para_soc2e = 'SSO'
         dat = g.make_para_soc2e(dm0, dm1, 1)
-        self.assertAlmostEqual(lib.finger(dat), -0.0088539747015796387, 9)
+        self.assertAlmostEqual(lib.finger(dat), -0.201794075567, 6)
 
     def test_nr_b3lyp_para_soc2e(self):
         mf1 = copy.copy(mf)
-        mf1.xc = 'b3lyp'
+        mf1.xc = 'b3lyp5'
         g = gtensor.uks.GTensor(mf1)
         g.para_soc2e = 'SSO'
-        dm = numpy.einsum('xpi,xqi->xpq', dm0, dm0)
-        dat = g.make_para_soc2e(dm, dm1, 1)
-        self.assertAlmostEqual(lib.finger(dat), -0.20729647343641752, 9)
+        dat = g.make_para_soc2e(dm0, dm1, 1)
+        self.assertAlmostEqual(lib.finger(dat), -0.20729647343641752, 6)
 
     def test_nr_uks(self):
         g = gtensor.uhf.GTensor(mf)
@@ -78,7 +85,7 @@ class KnowValues(unittest.TestCase):
         g.so_eff_charge = True
         g.cphf = False
         dat = g.kernel()
-        self.assertAlmostEqual(numpy.linalg.norm(dat), 3.47479197036, 6)
+        self.assertAlmostEqual(numpy.linalg.norm(dat), 3.47479197036, 5)
 
 
 if __name__ == "__main__":

@@ -147,6 +147,7 @@ class ESR(lib.StreamObject):
     '''
 
     def __init__(self, mf):
+        rhf_nmr.check_field_free_reference(mf)
         self.mol = mf.mol
         self.verbose = mf.mol.verbose
         self.stdout = mf.mol.stdout

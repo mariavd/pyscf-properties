@@ -147,6 +147,7 @@ def solve_mo1(nmrobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     '''
     cput1 = (logger.process_clock(), logger.perf_counter())
     log = logger.Logger(nmrobj.stdout, nmrobj.verbose)
+    rhf_nmr.check_field_free_reference(nmrobj._scf)
     if mo_energy is None: mo_energy = nmrobj._scf.mo_energy
     if mo_coeff is None: mo_coeff = nmrobj._scf.mo_coeff
     if mo_occ is None: mo_occ = nmrobj._scf.mo_occ

@@ -211,6 +211,7 @@ def _get_ao_coords(mol):
 
 class Magnetizability(lib.StreamObject):
     def __init__(self, mf):
+        rhf_nmr.check_field_free_reference(mf)
         mol = mf.mol
         self.mol = mol
         self.verbose = mol.verbose
