@@ -45,6 +45,60 @@ class TestDHFResponse(unittest.TestCase):
             with self.assertRaisesRegex(RuntimeError, 'converged'):
                 self.mf.NMR().kernel()
 
+    def test_time_reversal_broken_reference(self):
+        # H2 at 4 bohr, spin = 0: a determinant with opposite spins on the
+        # two atoms passes every count-based check. The closed-shell
+        # response then returns -4983 ppm (RMB) or -3e7 ppm (RKB, common
+        # origin). Found by an outside review, 27 December 2026.
+        from pyscf.prop.nmr import dhf_ku, dks
+        ok = gto.M(atom='H 0 0 0; H 0 0 1.4', unit='B', basis='sto-3g', verbose=0)
+        mol = gto.M(atom='H 0 0 0; H 0 0 4', unit='B', basis='sto-3g', verbose=0)
+        uhf = scf.UHF(mol).run(np.array([np.diag([1., 0.]), np.diag([0., 1.])]),
+                               conv_tol=1e-12)
+        start = dhf_ku.magnetised_guess(mol, [0, 0, 1], uhf=uhf)
+        for method in ('DHF', 'DKS'):
+            def reference(m, dm0=None):
+                mf = scf.dhf.DHF(m) if method == 'DHF' else dft.dks.UDKS(m)
+                if method == 'DKS':
+                    mf.xc = 'lda,vwn'
+                    mf.grids.level = 1
+                mf.run(dm0, conv_tol=1e-12, conv_tol_grad=1e-8)
+                self.assertTrue(mf.converged)
+                return mf
+            new = nmr.DHF if method == 'DHF' else nmr.DKS
+            with self.subTest(method=method):
+                good = reference(ok)
+                self.assertLess(dhf.time_reversal_defect(good), 1e-9)
+                # independent of a unitary mixing of the occupied pair
+                c = good.mo_coeff[:,good.mo_occ > 0] @ np.array([[1, 1j], [1j, 1]]) / 2**.5
+                self.assertLess(dhf.time_reversal_defect(good, c @ c.conj().T), 1e-9)
+                self.assertTrue(np.isfinite(new(good).kernel()).all())
+                broken = reference(mol, start)
+                self.assertGreater(dhf.time_reversal_defect(broken), 1.)
+                for mb, orig in (('RMB', None), ('RKB', (0., 0., 0.))):
+                    obj = new(broken)
+                    obj.mb, obj.gauge_orig = mb, orig
+                    with self.assertRaisesRegex(RuntimeError, 'time-reversal'):
+                        obj.kernel()
+                    # direct solver call
+                    with self.assertRaisesRegex(RuntimeError, 'time-reversal'):
+                        obj.solve_mo1()
+
+    def test_unconverged_response_is_an_error(self):
+        mf = self.mf
+        obj = mf.NMR()
+        n = mf.mo_coeff.shape[1]
+        nocc = int(mf.mo_occ.sum())
+        h1 = np.random.default_rng(0).normal(size=(3, n, nocc)) + 0j
+        s1 = np.zeros_like(h1)
+        for bad in (lambda x: np.full(x.size, np.nan + 0j),      # not finite
+                    lambda x: 50 * abs(x).ravel()):               # not linear
+            with self.assertRaisesRegex(RuntimeError, 'not converged'):
+                dhf._solve_withs1_real(bad, mf.mo_energy, mf.mo_occ, h1, s1,
+                                       max_cycle=2, tol=1e-9)
+        with self.assertRaisesRegex(RuntimeError, 'not converged'):
+            obj.solve_mo1(with_cphf=lambda x: 50 * abs(x).ravel())
+
     def test_invalid_balance_and_response(self):
         obj = self.mf.NMR()
         obj.mb = 'RBM'

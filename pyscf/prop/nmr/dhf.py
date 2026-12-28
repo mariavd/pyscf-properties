@@ -73,6 +73,47 @@ def _check_closed_shell(mf):
                                   'Open shells: pyscf.prop.nmr.dhf_ku.PNMR.')
 
 
+# Largest relative norm of the time-odd part of the density matrix that a
+# closed-shell reference may have. Converged closed shells give 1e-11;
+# broken-symmetry determinants of a singlet molecule give about 1.
+TIME_REVERSAL_TOL = 1e-6
+
+
+def time_reversal_defect(mf, dm=None):
+    """||S^1/2 (D - T D T^-1) S^1/2|| / ||S^1/2 D S^1/2|| (Frobenius norms)
+    of the four-component density matrix: zero for a Kramers-restricted
+    closed shell, whatever unitary mixes the occupied spinors."""
+    if dm is None:
+        dm = mf.make_rdm1()
+    s = mf.get_ovlp()
+    odd = dm - scf.dhf.time_reversal_matrix(mf.mol, dm)
+    num = numpy.einsum('ij,ji->', s @ odd, s @ odd.conj().T).real
+    den = numpy.einsum('ij,ji->', s @ dm, s @ dm.conj().T).real
+    return numpy.sqrt(max(num, 0.) / den)
+
+
+def _check_time_reversal(nmrobj, mf):
+    """The closed-shell response equations assume a time-reversal symmetric
+    reference: no spin density, no current, no first-order charge density.
+    spin = 0 and an even number of electrons do not guarantee it: a
+    broken-symmetry determinant (stretched bonds, a magnetised start) passes
+    both, and its response to a field perpendicular to the magnetisation is
+    meaningless (thousands of ppm for H2 at 4 bohr)."""
+    if mf.mo_coeff is None or mf.mo_occ is None:
+        return
+    key = (id(mf.mo_coeff), id(mf.mo_occ))
+    cached = getattr(nmrobj, '_time_reversal_checked', None)
+    if cached is None or cached[0] != key:
+        cached = (key, time_reversal_defect(mf))
+        nmrobj._time_reversal_checked = cached
+    if not cached[1] <= TIME_REVERSAL_TOL:
+        raise RuntimeError(
+            'The reference is not time-reversal symmetric (relative time-odd '
+            'part of the density matrix %.1e, limit %.0e). nmr.DHF and nmr.DKS '
+            'are for closed shells; a broken-symmetry or open-shell determinant '
+            'needs pyscf.prop.nmr.dhf_ku.' % (cached[1], TIME_REVERSAL_TOL))
+
+
 def _check_scf_tolerance(nmrobj, mf):
     # Shieldings are linear in the orbital error. With PySCF's default DHF
     # thresholds (conv_tol=1e-9, gradient ~3e-5) tensor elements of bent
@@ -427,10 +468,11 @@ def _solve_withs1_real(fvind, mo_energy, mo_occ, h1, s1, max_cycle=50,
         resid = numpy.linalg.norm(op.matvec(x[k]) - b[k]) / bnorm
         log.debug('DHF CPHF field %d: GMRES info %d, relative residual %g',
                   k, info, resid)
-        if resid > max(tol, 1e-12) * 10:
-            log.warn('DHF CPHF equations not converged for field component '
-                     '%d: relative residual %g. Increase max_cycle_cphf.',
-                     k, resid)
+        # written so that a NaN fails
+        if not resid <= max(tol, 1e-12) * 10:
+            raise RuntimeError('DHF CPHF equations not converged for field '
+                               'component %d: relative residual %g (GMRES info '
+                               '%d). Increase max_cycle_cphf.' % (k, resid, info))
 
     mo1 = unpack(x)
     mo1[:,occidx] = base[:,occidx]
@@ -493,6 +535,7 @@ class NMR(rhf_nmr.NMR):
     def _check_method(self, mf):
         _check_method(mf)
         _check_closed_shell(mf)
+        _check_time_reversal(self, mf)
 
     def gen_vind(self, mf, mo_coeff, mo_occ):
         return gen_vind(mf, mo_coeff, mo_occ)
