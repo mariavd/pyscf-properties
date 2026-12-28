@@ -193,7 +193,7 @@ def get_fock(nmrobj, dm0=None, gauge_orig=None):
         dm0 = lib.tag_array(dm0, mo_coeff=mf.mo_coeff, mo_occ=mf.mo_occ)
         h1 = -get_vxc_giao(ni, mol, mf.grids, mf.xc, dm0,
                            max_memory=max_memory, verbose=nmrobj.verbose,
-                           tau_gauge=nmrobj.tau_gauge)
+                           tau_gauge=rks_nmr._tau_gauge_of(nmrobj) or 'dobson')
 
         intor = mol._add_suffix('int2e_ig1')
         # LC functionals can have long-range exchange even when hyb is zero.
@@ -219,11 +219,9 @@ def get_fock(nmrobj, dm0=None, gauge_orig=None):
             h1 = numpy.array((h1, h1))
         mf = nmrobj._scf
         ni = mf._numint
-        if ni._xc_type(mf.xc) == 'MGGA':
-            rks_nmr._check_tau_gauge(nmrobj.tau_gauge)
-            if nmrobj.tau_gauge == 'ms':
-                h1 -= get_vxc_cg(ni, mol, mf.grids, mf.xc, dm0, gauge_orig,
-                                 max(2000, mf.max_memory*.9-lib.current_memory()[0]))
+        if rks_nmr._tau_gauge_of(nmrobj) == 'ms':
+            h1 -= get_vxc_cg(ni, mol, mf.grids, mf.xc, dm0, gauge_orig,
+                             max(2000, mf.max_memory*.9-lib.current_memory()[0]))
     if nmrobj.chkfile:
         lib.chkfile.dump(nmrobj.chkfile, 'nmr/h1', h1)
     return h1
@@ -276,11 +274,9 @@ def solve_mo1(nmrobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     if mo_occ is None: mo_occ = mf.mo_occ
     if with_cphf and not callable(with_cphf):
         libxc = mf._numint.libxc
-        mgga = mf._numint._xc_type(mf.xc) == 'MGGA'
-        if mgga:
-            rks_nmr._check_tau_gauge(nmrobj.tau_gauge)
-        if libxc.is_hybrid_xc(mf.xc) or (mgga and nmrobj.tau_gauge == 'dobson'):
-            with_cphf = gen_vind(mf, mo_coeff, mo_occ, nmrobj.tau_gauge)
+        tau_gauge = rks_nmr._tau_gauge_of(nmrobj)
+        if libxc.is_hybrid_xc(mf.xc) or tau_gauge == 'dobson':
+            with_cphf = gen_vind(mf, mo_coeff, mo_occ, tau_gauge or 'dobson')
         else:
             with_cphf = False
     return uhf_nmr.solve_mo1(nmrobj, mo_energy, mo_coeff, mo_occ,

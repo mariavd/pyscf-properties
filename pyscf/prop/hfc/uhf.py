@@ -225,6 +225,8 @@ def _write(hfcobj, tensor, title):
 class HyperfineCoupling(lib.StreamObject):
     '''dE = I dot gtensor dot s'''
     def __init__(self, scf_method):
+        from pyscf.prop.nmr.rhf import check_field_free_reference
+        check_field_free_reference(scf_method)
         self.mol = scf_method.mol
         self.verbose = scf_method.mol.verbose
         self.stdout = scf_method.mol.stdout

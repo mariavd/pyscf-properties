@@ -32,6 +32,26 @@ def _check_tau_gauge(tau_gauge):
     if tau_gauge not in TAU_GAUGES:
         raise ValueError("tau_gauge must be 'dobson', 'ms' or 'none'")
 
+def _tau_gauge_of(propobj):
+    '''Gauge treatment of tau for the object that calls get_fock or solve_mo1.
+
+    These two functions are shared with other properties (magnetizability,
+    nuclear spin-rotation, rotational g tensor, g tensor, ESR), whose classes
+    have no attribute tau_gauge.  For LDA, GGA and hybrids the setting is not
+    used and None is returned.  For a meta-GGA the attribute is required: a
+    property without it has no meta-GGA implementation (its second-order
+    terms are missing) and is refused.
+    '''
+    mf = propobj._scf
+    if mf._numint._xc_type(mf.xc) != 'MGGA':
+        return None
+    if not hasattr(propobj, 'tau_gauge'):
+        raise NotImplementedError(
+            'meta-GGA functionals are not implemented for %s'
+            % propobj.__class__.__name__)
+    _check_tau_gauge(propobj.tau_gauge)
+    return propobj.tau_gauge
+
 def _check_no_laplacian(vxc):
     if vxc[2] is not None and abs(numpy.asarray(vxc[2])).max() > 0:
         raise NotImplementedError('functionals of the Laplacian of the density')
@@ -251,7 +271,7 @@ def get_fock(nmrobj, dm0=None, gauge_orig=None):
         dm0 = lib.tag_array(dm0, mo_coeff=mf.mo_coeff, mo_occ=mf.mo_occ)
         h1 -= get_vxc_giao(ni, mol, mf.grids, mf.xc, dm0,
                            max_memory=max_memory, verbose=nmrobj.verbose,
-                           tau_gauge=nmrobj.tau_gauge)
+                           tau_gauge=_tau_gauge_of(nmrobj) or 'dobson')
 
         intor = mol._add_suffix('int2e_ig1')
         # LC functionals can have long-range exchange even when hyb is zero.
@@ -270,11 +290,9 @@ def get_fock(nmrobj, dm0=None, gauge_orig=None):
             h1 = -.5 * mol.intor('int1e_cg_irxp', 3)
         mf = nmrobj._scf
         ni = mf._numint
-        if ni._xc_type(mf.xc) == 'MGGA':
-            _check_tau_gauge(nmrobj.tau_gauge)
-            if nmrobj.tau_gauge == 'ms':
-                h1 -= get_vxc_cg(ni, mol, mf.grids, mf.xc, dm0, gauge_orig,
-                                 max(2000, mf.max_memory*.9-lib.current_memory()[0]))
+        if _tau_gauge_of(nmrobj) == 'ms':
+            h1 -= get_vxc_cg(ni, mol, mf.grids, mf.xc, dm0, gauge_orig,
+                             max(2000, mf.max_memory*.9-lib.current_memory()[0]))
     if nmrobj.chkfile:
         lib.chkfile.dump(nmrobj.chkfile, 'nmr/h1', h1)
     return h1
@@ -317,11 +335,9 @@ def solve_mo1(nmrobj, mo_energy=None, mo_coeff=None, mo_occ=None,
     if mo_occ is None: mo_occ = mf.mo_occ
     if with_cphf and not callable(with_cphf):
         libxc = mf._numint.libxc
-        mgga = mf._numint._xc_type(mf.xc) == 'MGGA'
-        if mgga:
-            _check_tau_gauge(nmrobj.tau_gauge)
-        if libxc.is_hybrid_xc(mf.xc) or (mgga and nmrobj.tau_gauge == 'dobson'):
-            with_cphf = gen_vind(mf, mo_coeff, mo_occ, nmrobj.tau_gauge)
+        tau_gauge = _tau_gauge_of(nmrobj)
+        if libxc.is_hybrid_xc(mf.xc) or tau_gauge == 'dobson':
+            with_cphf = gen_vind(mf, mo_coeff, mo_occ, tau_gauge or 'dobson')
         else:
             with_cphf = False
     return rhf_nmr.solve_mo1(nmrobj, mo_energy, mo_coeff, mo_occ,

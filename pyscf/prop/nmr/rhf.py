@@ -182,6 +182,7 @@ def solve_mo1(nmrobj, mo_energy=None, mo_coeff=None, mo_occ=None,
             If a function is given, CPHF equation will be solved, and the
             given function is used to compute induced potential
     '''
+    check_field_free_reference(nmrobj._scf)
     if mo_energy is None: mo_energy = nmrobj._scf.mo_energy
     if mo_coeff is None: mo_coeff = nmrobj._scf.mo_coeff
     if mo_occ is None: mo_occ = nmrobj._scf.mo_occ
@@ -245,8 +246,37 @@ def gen_vind(mf, mo_coeff, mo_occ):
     return vind
 
 
+def check_field_free_reference(mf):
+    '''Refuse a reference that the field-free response theory does not cover.
+
+    The non-relativistic magnetic properties of this package are derivatives
+    at zero field of a real, field-free reference.  A finite-field
+    calculation (London orbitals of pyscf.london, or complex orbitals of a
+    non-relativistic SCF in an explicit magnetic field) is a different
+    object: with it the formulas return numbers that are neither zero-field
+    values nor derivatives at that field.
+    '''
+    for cls in type(mf).__mro__:
+        if (cls.__module__ + '.').startswith('pyscf.london.'):
+            raise NotImplementedError(
+                'a finite-field London SCF object (pyscf.london) cannot be '
+                'used for field-free magnetic response properties')
+    from pyscf import scf
+    if not isinstance(mf, (scf.hf.RHF, scf.uhf.UHF)):
+        return
+    mo_coeff = getattr(mf, 'mo_coeff', None)
+    if mo_coeff is None:
+        return
+    for c in (mo_coeff if isinstance(mo_coeff, (tuple, list)) else [mo_coeff]):
+        c = numpy.asarray(c)
+        if numpy.iscomplexobj(c) and abs(c.imag).max() > 1e-10:
+            raise NotImplementedError(
+                'complex orbitals: the field-free magnetic response '
+                'properties need a real non-relativistic reference')
+
 class NMR(lib.StreamObject):
     def __init__(self, scf_method):
+        check_field_free_reference(scf_method)
         self.mol = scf_method.mol
         self.verbose = scf_method.mol.verbose
         self.stdout = scf_method.mol.stdout
