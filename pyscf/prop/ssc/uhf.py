@@ -253,10 +253,13 @@ def make_fcsd(sscobj, nuc_pair=None):
     mo1aa, mo1ab, mo1ba, mo1bb = solve_mo1_fc(sscobj, h1)
     h1 = None
     h1aa, h1ab, h1ba, h1bb = make_h1_fcsd(mol, mo_coeff, mo_occ, sorted(atm1dic.keys()))
-    mo1aa = mo1aa.reshape(h1aa.shape)
-    mo1ab = mo1ab.reshape(h1ab.shape)
-    mo1ba = mo1ba.reshape(h1ba.shape)
-    mo1bb = mo1bb.reshape(h1bb.shape)
+    # the responses are those of the second nuclei of the pairs, whose
+    # number can differ from that of the first ones
+    n2 = len(atm2dic)
+    mo1aa = mo1aa.reshape((n2,) + h1aa.shape[1:])
+    mo1ab = mo1ab.reshape((n2,) + h1ab.shape[1:])
+    mo1ba = mo1ba.reshape((n2,) + h1ba.shape[1:])
+    mo1bb = mo1bb.reshape((n2,) + h1bb.shape[1:])
     para = []
     for i,j in nuc_pair:
         at1 = atm1dic[i]
