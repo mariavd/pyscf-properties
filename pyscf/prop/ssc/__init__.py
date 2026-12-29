@@ -26,5 +26,7 @@ try:
     from pyscf.prop.ssc import uks
     RKS = rks.SSC
     UKS = uks.SSC
+    from pyscf.prop.ssc import dks
+    DKS = dks.SSC
 except ImportError:
     pass

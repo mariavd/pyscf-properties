@@ -201,7 +201,7 @@ def solve_mo1(sscobj, mo_energy=None, mo_coeff=None, mo_occ=None,
         if callable(with_cphf):
             vind = with_cphf
         else:
-            vind = gen_vind(sscobj._scf, mo_coeff, mo_occ)
+            vind = sscobj.gen_vind(sscobj._scf, mo_coeff, mo_occ)
         mo1, mo_e1 = _solve_real(vind, mo_energy, mo_occ, h1,
                                  sscobj.max_cycle_cphf, sscobj.conv_tol,
                                  verbose=log)
@@ -285,6 +285,18 @@ class SpinSpinCoupling(rhf_ssc.SpinSpinCoupling):
     def __init__(self, scf_method):
         self.mb = 'sternheim' # or RMB, RKB
         rhf_ssc.SpinSpinCoupling.__init__(self, scf_method)
+        self._check_method(scf_method)
+
+    def _check_method(self, mf):
+        # the induced potential below is Coulomb and exchange: with a
+        # Kohn-Sham reference it would be a wrong response without any sign
+        from pyscf.dft import dks as dks_scf
+        if isinstance(mf, dks_scf.KohnShamDFT):
+            raise TypeError('ssc.DHF requires a Dirac-Hartree-Fock reference; '
+                            'use pyscf.prop.ssc.dks.SSC for Dirac-Kohn-Sham')
+
+    def gen_vind(self, mf, mo_coeff, mo_occ):
+        return gen_vind(mf, mo_coeff, mo_occ)
 
     def dump_flags(self, verbose=None):
         rhf_ssc.SpinSpinCoupling.dump_flags(self, verbose)

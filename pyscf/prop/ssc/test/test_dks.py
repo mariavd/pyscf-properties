@@ -1,0 +1,179 @@
+#!/usr/bin/env python
+'''4c Kohn-Sham (DKS) spin-spin couplings of closed shells.'''
+import unittest
+import numpy as np
+from pyscf import gto, scf, dft, lib
+from pyscf.data import nist
+from pyscf.prop import ssc
+from pyscf.prop.ssc import dhf as ssc_dhf, dks as ssc_dks
+
+try:
+    import mcfun
+except ImportError:
+    mcfun = None
+
+WATER = np.array([[0., 0., 0.], [1.43, 1.11, 0.], [-1.43, 1.11, 0.]])
+PAIRS = [(1, 0), (0, 1), (2, 1)]
+
+
+def water(basis='sto-3g'):
+    return gto.M(atom=list(zip(('O', 'H', 'H'), WATER)), unit='B', basis=basis,
+                 verbose=0)
+
+
+def converge(mf, xc=None, level=1):
+    if xc is not None:
+        mf.xc = xc
+        mf.grids.level = level
+    mf.run(conv_tol=1e-12, conv_tol_grad=1e-7)
+    if not mf.converged:
+        raise RuntimeError('SCF failed to converge')
+    return mf
+
+
+def coupling(mf, mb='RKB', cls=ssc_dks.SSC, **kwargs):
+    obj = cls(mf)
+    obj.mb = mb
+    obj.cphf = True
+    obj.conv_tol = 1e-10
+    obj.max_cycle_cphf = 200
+    obj.nuc_pair = PAIRS
+    obj.verbose = 0
+    obj.__dict__.update(kwargs)
+    return obj
+
+
+def operators(mol, atom):
+    '''c alpha.(e_b x r_K)/r_K^3 in the four-component AO basis'''
+    n = mol.nao_2c()
+    with mol.with_rinv_origin(mol.atom_coord(atom)):
+        a01 = mol.intor('int1e_sa01sp_spinor', 3)
+    h = np.zeros((3, 2*n, 2*n), complex)
+    h[:,:n,n:] = .5 * a01
+    h[:,n:,:n] = .5 * a01.conj().transpose(0, 2, 1)
+    return h
+
+
+class TestDKSCouplings(unittest.TestCase):
+    @classmethod
+    def setUpClass(cls):
+        cls.lda = converge(dft.dks.UDKS(water()), 'lda,vwn')
+
+    def test_guards(self):
+        with self.assertRaises(TypeError):
+            ssc_dhf.SSC(self.lda)
+        with self.assertRaises(TypeError):
+            ssc_dks.SSC(scf.dhf.DHF(water()))
+        mf = dft.dks.UDKS(water())
+        mf.xc = 'tpss'
+        with self.assertRaises(NotImplementedError):
+            ssc_dks.SSC(mf)
+        obj = coupling(self.lda, mb='sternheim')
+        with self.assertRaises(NotImplementedError):
+            obj.solve_mo1()
+        self.assertIs(ssc.DKS, ssc_dks.SSC)
+
+    def test_exact_exchange_limit(self):
+        # 100 % exact exchange and no correlation is Hartree-Fock
+        ref = converge(scf.dhf.DHF(water()))
+        mf = converge(dft.dks.UDKS(water()), 'hf')
+        for mb in ('RKB', 'RMB'):
+            e_hf = coupling(ref, mb, ssc_dhf.SSC).kernel()
+            e_ks = coupling(mf, mb).kernel()
+            np.testing.assert_allclose(e_ks, e_hf, atol=1e-6*abs(e_hf).max(), rtol=0)
+
+    def test_residual_and_symmetry(self):
+        mf = self.lda
+        obj = coupling(mf)
+        mo1 = obj.solve_mo1()[0]
+        occ = mf.mo_occ > 0
+        h1 = np.asarray(ssc_dhf.make_h1(mf.mol, mf.mo_coeff, mf.mo_occ, [0, 1]))
+        eai = mf.mo_energy[~occ][:,None] - mf.mo_energy[occ]
+        res = eai * mo1 + obj.gen_vind(mf, mf.mo_coeff, mf.mo_occ)(mo1).reshape(mo1.shape) + h1
+        rel = (np.linalg.norm(res.reshape(len(h1), -1), axis=1)
+               / np.linalg.norm(h1.reshape(len(h1), -1), axis=1))
+        self.assertLess(rel.max(), 1e-8)
+        # RKB: K(O,H) from the moment of H is the transpose of K(H,O)
+        e = obj.kernel(mo1=mo1)
+        np.testing.assert_allclose(e[0], e[1].T, atol=1e-8*abs(e).max(), rtol=0)
+        # the kernel matters
+        e0 = coupling(mf, cphf=False).kernel()
+        self.assertGreater(abs(e0 - e).max(), 1e-2*abs(e).max())
+
+    def _finite_moment(self, mf, collinear, spin_density='betasigma'):
+        # SCF with the moment of nucleus K in the Hamiltonian; the
+        # derivative of <c alpha.A_L> is the RKB coupling
+        mol = mf.mol
+        e = coupling(mf, spin_density=spin_density).kernel() / nist.ALPHA**4
+        h0 = mf.get_hcore()
+        ops = {a: operators(mol, a) for a in range(mol.natm)}
+
+        def moments(k, b, x):
+            pert = dft.dks.UDKS(mol)
+            pert.xc = mf.xc
+            pert.grids = mf.grids
+            pert.collinear = collinear
+            pert.get_hcore = lambda *args: h0 + x * ops[k][b]
+            pert.conv_tol = 1e-13
+            pert.conv_tol_grad = 1e-9
+            pert.kernel(dm0=mf.make_rdm1())
+            self.assertTrue(pert.converged)
+            dm = pert.make_rdm1()
+            return {l: np.einsum('aij,ji->a', ops[l], dm).real for l in range(mol.natm)}
+
+        # the contact field polarizes the core strongly: 1e-3 is already
+        # 1 % outside the linear regime, 1e-5 agrees to 2e-5 relative
+        x = 1e-5
+        for b in range(3):
+            for k in (0, 1):
+                up, dn = moments(k, b, x), moments(k, b, -x)
+                for n, (l, kk) in enumerate(PAIRS):
+                    if kk == k:
+                        fd = (up[l] - dn[l]) / (2*x)
+                        np.testing.assert_allclose(fd, e[n][:,b], atol=5e-5*abs(e).max(), rtol=0)
+
+    def test_finite_moment_lda(self):
+        self._finite_moment(self.lda, 'ncol')
+
+    @unittest.skipIf(mcfun is None, 'mcfun library not found')
+    def test_finite_moment_pbe(self):
+        self._finite_moment(converge(dft.dks.UDKS(water()), 'pbe,pbe'), 'mcol')
+
+    def test_spin_density_definitions(self):
+        a = coupling(self.lda).kernel()
+        b = coupling(self.lda, spin_density='sigma').kernel()
+        diff = abs(a - b).max() / abs(a).max()
+        self.assertGreater(diff, 1e-9)
+        self.assertLess(diff, 1e-3)
+
+    def test_nonrelativistic_limit(self):
+        # c -> infinity: DSO + PSO + FC + SD of the non-relativistic
+        # Kohn-Sham couplings (g_e = 2), approached as 1/c^2
+        def molecule():
+            return gto.M(atom='H 0 0 .917; F 0 0 0', basis='sto-3g', verbose=0)
+        pairs = [(0, 1)]
+        for xc in ('lda,vwn', 'pbe,pbe', 'pbe0'):
+            ref = converge(dft.RKS(molecule()), xc, 3)
+            obj = ssc.RKS(ref)
+            obj.verbose = 0
+            obj.nuc_pair = pairs
+            obj.cphf = True
+            obj.conv_tol = 1e-11
+            obj.with_fcsd = True
+            nr = np.trace(obj.kernel()[0]) / 3 / nist.ALPHA**4
+            shifts = []
+            for k in (2, 4, 8):
+                with lib.temporary_env(scf.hf, overlap_zero_eigenvalue_threshold=1e-12), \
+                     lib.temporary_env(lib.param, LIGHT_SPEED=k/nist.ALPHA):
+                    mf = converge(dft.dks.UDKS(molecule()), xc, 3)
+                    e = coupling(mf, 'RMB', nuc_pair=pairs).kernel()[0]
+                    shifts.append((np.trace(e) / 3 / nist.ALPHA**4 - nr) * k**2)
+            with self.subTest(xc=xc):
+                self.assertGreater(abs(shifts[0]), 1e-3*abs(nr))
+                for delta in shifts[1:]:
+                    np.testing.assert_allclose(delta, shifts[0], rtol=.1, atol=2e-3*abs(nr))
+
+
+if __name__ == '__main__':
+    print('Tests for 4c Kohn-Sham spin-spin couplings')
+    unittest.main()
