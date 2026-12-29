@@ -152,7 +152,7 @@ def make_para(sscobj, mol, mo1, mo_coeff, mo_occ, nuc_pair=None):
     atm2dic = dict([(ia,k) for k,ia in enumerate(atm2lst)])
     # mo1 is the response to the nuclei of atm2lst (see solve_mo1)
     mo1 = mo1.reshape(len(atm2lst),3,nvir,nocc)
-    h1 = make_h1(mol, mo_coeff, mo_occ, atm1lst)
+    h1 = sscobj.make_h1(mol, mo_coeff, mo_occ, atm1lst)
     h1 = numpy.asarray(h1).reshape(len(atm1lst),3,nvir,nocc)
 
     para = []
@@ -195,7 +195,7 @@ def solve_mo1(sscobj, mo_energy=None, mo_coeff=None, mo_occ=None,
 
     atmlst = sorted(set([j for i,j in sscobj.nuc_pair]))
     if h1 is None:
-        h1 = numpy.asarray(make_h1(mol, mo_coeff, mo_occ, atmlst))
+        h1 = numpy.asarray(sscobj.make_h1(mol, mo_coeff, mo_occ, atmlst))
 
     if with_cphf:
         if callable(with_cphf):
@@ -294,6 +294,11 @@ class SpinSpinCoupling(rhf_ssc.SpinSpinCoupling):
         if isinstance(mf, dks_scf.KohnShamDFT):
             raise TypeError('ssc.DHF requires a Dirac-Hartree-Fock reference; '
                             'use pyscf.prop.ssc.dks.SSC for Dirac-Kohn-Sham')
+
+    def make_h1(self, mol, mo_coeff, mo_occ, atmlst):
+        '''First-order Hamiltonian of the nuclear moments in the vir-occ
+        block; a hook for terms beyond the one-electron operator.'''
+        return make_h1(mol, mo_coeff, mo_occ, atmlst)
 
     def gen_vind(self, mf, mo_coeff, mo_occ):
         return gen_vind(mf, mo_coeff, mo_occ)
