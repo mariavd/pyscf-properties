@@ -99,6 +99,67 @@ class TestDHFResponse(unittest.TestCase):
         with self.assertRaisesRegex(RuntimeError, 'not converged'):
             obj.solve_mo1(with_cphf=lambda x: 50 * abs(x).ravel())
 
+    def test_lockstep_gmres(self):
+        # Same solutions and the same number of steps as separate GMRES
+        # solutions, with one operator call per step for all right-hand
+        # sides; also with restarts.
+        from scipy.sparse.linalg import LinearOperator, gmres
+        rng = np.random.default_rng(1)
+        n = 120
+        a = np.eye(n) + .04 * rng.normal(size=(n, n))
+        b = rng.normal(size=(4, n))
+        b[1] = 0
+        b[2] *= 1e-5
+        for restart in (100, 6):
+            calls = []
+
+            def matvec(x, idx):
+                calls.append(len(x))
+                self.assertEqual(len(x), len(idx))
+                return x @ a.T
+            x, info = dhf._gmres_lockstep(matvec, b, 1e-10, restart, 200)
+            self.assertFalse(info.any())
+            np.testing.assert_array_equal(x[1], 0)
+            resid = np.linalg.norm(x @ a.T - b, axis=1)
+            self.assertTrue((resid <= 1.01e-10 * np.linalg.norm(b, axis=1)).all())
+            steps = []
+            for k in (0, 2, 3):
+                count = [0]
+
+                def one(v):
+                    count[0] += 1
+                    return a @ v
+                op = LinearOperator((n, n), matvec=one, dtype=float)
+                ref = gmres(op, b[k], rtol=1e-10, atol=0, restart=restart,
+                            maxiter=200)[0]
+                np.testing.assert_allclose(x[k], ref, atol=1e-9 * abs(ref).max())
+                steps.append(count[0])
+            self.assertLessEqual(len(calls), max(steps))
+            # from an approximate solution, until the recomputed residual is small
+            x, info = dhf._gmres_lockstep(matvec, b, 1e-10, restart, 200, x0=x*(1+1e-6))
+            self.assertFalse(info.any())
+            resid = np.linalg.norm(x @ a.T - b, axis=1)
+            self.assertTrue((resid <= 1.01e-10 * np.linalg.norm(b, axis=1)).all())
+        info = dhf._gmres_lockstep(lambda x, idx: x * np.nan, b)[1]
+        self.assertEqual(list(info), [-1, 0, -1, -1])
+
+    def test_field_directions_together(self):
+        mf = self.mf
+        obj = mf.NMR()
+        vind = obj.gen_vind(mf, mf.mo_coeff, mf.mo_occ)
+        n = mf.mo_coeff.shape[1] * mf.mol.nelectron
+        sizes = []
+
+        def count(x):
+            sizes.append(x.size // n)
+            return vind(x)
+        mo1 = obj.solve_mo1(with_cphf=count)[0]
+        self.assertEqual(sizes[0], 3)
+        self.assertEqual(sizes[-1], 3)
+        self.assertLess(len(sizes), 20)
+        self.assertGreater(np.mean(sizes), 2)
+        self.assertLess(abs(mo1 - obj.solve_mo1()[0]).max(), 1e-9 * abs(mo1).max())
+
     def test_invalid_balance_and_response(self):
         obj = self.mf.NMR()
         obj.mb = 'RBM'
