@@ -397,6 +397,76 @@ def gen_vind(mf, mo_coeff, mo_occ):
         return v1mo.ravel()
     return vind
 
+def _gmres_lockstep(matvec, b, tol=1e-9, restart=100, max_restarts=50, x0=None):
+    """Restarted GMRES for several independent right-hand sides in lockstep.
+
+    matvec(x, idx) applies the real linear operator to the rows of x, which
+    belong to the right-hand sides idx. Every right-hand side has its own
+    Krylov space, as if the systems were solved one after the other, but each
+    step is one call of matvec for all systems that are not converged yet.
+    Returns the solutions and a flag per system (0: converged to the relative
+    residual tol according to GMRES, 1: not converged, -1: matvec returned
+    numbers that are not finite). Without x0 the caller checks the true
+    residuals. With x0 the iterations start from there, and a system only
+    counts as converged when its recomputed residual b - A x is below tol.
+    """
+    b = numpy.asarray(b)
+    nset, n = b.shape
+    restart = min(restart, n)
+    x = numpy.zeros_like(b) if x0 is None else numpy.array(x0)
+    bnorm = numpy.linalg.norm(b, axis=1)
+    info = numpy.ones(nset, dtype=int)
+    info[bnorm == 0] = 0
+    r = b.copy()
+    for cycle in range(max_restarts):
+        active = [k for k in range(nset) if info[k] > 0]
+        if not active:
+            break
+        if cycle > 0 or x0 is not None:
+            r[active] = b[active] - matvec(x[active], active)
+        beta = numpy.linalg.norm(r, axis=1)
+        for k in active:
+            if beta[k] <= tol * bnorm[k]:
+                info[k] = 0
+        active = [k for k in active if info[k] > 0]
+        basis = dict((k, [r[k] / beta[k]]) for k in active)
+        hess = dict((k, numpy.zeros((restart+1, restart))) for k in active)
+        running = list(active)
+        for j in range(restart):
+            if not running:
+                break
+            w = matvec(numpy.array([basis[k][j] for k in running]), running)
+            still = []
+            for k, v in zip(running, w):
+                q = numpy.array(basis[k])
+                vnorm = numpy.linalg.norm(v)
+                for _ in range(2):  # Gram-Schmidt, twice
+                    c = q @ v
+                    v = v - c @ q
+                    hess[k][:j+1,j] += c
+                h = numpy.linalg.norm(v)
+                hess[k][j+1,j] = h
+                e1 = numpy.zeros(j + 2)
+                e1[0] = beta[k]
+                hk = hess[k][:j+2,:j+1]
+                if not numpy.isfinite(hk).all():
+                    x[k] = numpy.nan
+                    info[k] = -1
+                    continue
+                y = numpy.linalg.lstsq(hk, e1, rcond=None)[0]
+                res = numpy.linalg.norm(hk @ y - e1)
+                done = res <= tol * bnorm[k]
+                if done or j + 1 == restart or h <= 1e-14 * vnorm:
+                    x[k] += y @ q
+                    if done and x0 is None:
+                        info[k] = 0
+                else:
+                    basis[k].append(v / h)
+                    still.append(k)
+            running = still
+    return x, info
+
+
 #TODO: merge to hessian.rhf.solve_mo1 function
 def _solve_withs1_real(fvind, mo_energy, mo_occ, h1, s1, max_cycle=50,
                        tol=1e-9, verbose=logger.WARN):
@@ -447,36 +517,46 @@ def _solve_withs1_real(fvind, mo_energy, mo_occ, h1, s1, max_cycle=50,
     b = pack(rhs)
     # pyscf.lib.krylov can report subspace convergence while the true
     # residual of this non-symmetric system stays at 1e-5..1e-2. Use
-    # restarted GMRES and check the true residual.
-    from scipy.sparse.linalg import LinearOperator, gmres
-    n = b.shape[1]
-    op = LinearOperator((n, n), dtype=float,
-                        matvec=lambda v: v + vind_vo(v[None])[0])
-    restart = min(n, 100)
-    x = numpy.empty_like(b)
-    for k in range(b.shape[0]):
-        bnorm = numpy.linalg.norm(b[k])
-        if bnorm == 0:
-            x[k] = 0
-            continue
-        try:
-            x[k], info = gmres(op, b[k], rtol=tol, atol=0, restart=restart,
-                               maxiter=max(max_cycle, 1))
-        except TypeError:  # SciPy < 1.12
-            x[k], info = gmres(op, b[k], tol=tol, atol=0, restart=restart,
-                               maxiter=max(max_cycle, 1))
-        resid = numpy.linalg.norm(op.matvec(x[k]) - b[k]) / bnorm
+    # restarted GMRES and check the true residual. All right-hand sides
+    # (field directions) advance together: one call of fvind per step.
+    op = lambda v, idx=None: v + vind_vo(v)
+    x, info = _gmres_lockstep(op, b, tol, 100, max(max_cycle, 1))
+
+    bnorm = numpy.linalg.norm(b, axis=1)
+    bnorm[bnorm == 0] = 1
+    thresh = max(tol, 1e-12) * 10
+
+    def finish(k):
+        # Orbitals and first-order Fock matrix. fvind is R-linear, so the last
+        # potential also gives the true residual x + e_ai fvind(x) - rhs of
+        # the vir-occ equations.
+        mo1 = unpack(x[k])
+        mo1[:,occidx] = base[k][:,occidx]
+        f1 = hs[k] + fvind(mo1).reshape(-1, nmo, nocc)
+        r = numpy.linalg.norm(pack(mo1[:,viridx] + f1[:,viridx] * e_ai), axis=1)
+        return mo1, f1, r / bnorm[k]
+
+    mo1, fock1, resid = finish(slice(None))
+    bad = numpy.where(~(resid <= thresh))[0]
+    if bad.size:
+        # The integral screening depends on the density, so fvind is linear
+        # only up to the screening threshold. For a very small solution that
+        # error can exceed a tight tol. Iterate on the recomputed residual.
+        x[bad], info[bad] = _gmres_lockstep(op, b[bad], tol, 100,
+                                            max(max_cycle, 1), x0=x[bad])
+        mo1[bad], fock1[bad] = finish(bad)[:2]
+        resid[bad] = numpy.linalg.norm(op(x[bad]) - b[bad], axis=1) / bnorm[bad]
+    hs = fock1
+    for k in range(nset):
         log.debug('DHF CPHF field %d: GMRES info %d, relative residual %g',
-                  k, info, resid)
+                  k, info[k], resid[k])
         # written so that a NaN fails
-        if not resid <= max(tol, 1e-12) * 10:
+        if not resid[k] <= thresh:
             raise RuntimeError('DHF CPHF equations not converged for field '
                                'component %d: relative residual %g (GMRES info '
-                               '%d). Increase max_cycle_cphf.' % (k, resid, info))
+                               '%d). Increase max_cycle_cphf.'
+                               % (k, resid[k], info[k]))
 
-    mo1 = unpack(x)
-    mo1[:,occidx] = base[:,occidx]
-    hs = hs + fvind(mo1).reshape(nset, nmo, nocc)
     mo1[:,viridx] = hs[:,viridx] / (e_i - e_a[:,None])
     mo_e1 = hs[:,occidx,:] + mo1[:,occidx] * (e_i[:,None] - e_i)
     return mo1, mo_e1

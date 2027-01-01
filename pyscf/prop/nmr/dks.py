@@ -78,13 +78,16 @@ the default of DIRAC. The two differ in the sign of the small-component
 part and give different shieldings.
 '''
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy
 from pyscf import lib
 from pyscf.lib import logger
 from pyscf.dft import dks as dks_scf
 from pyscf.dft import r_numint, xc_deriv
-from pyscf.dft.numint import _dot_ao_ao
+from pyscf.dft.numint import _dot_ao_ao, _dot_ao_dm, _scale_ao
 from pyscf.prop.nmr import dhf as dhf_nmr
+from pyscf.prop.nmr import dks_orbital
 
 SPIN_DENSITIES = ('betasigma', 'sigma')
 TAU_GAUGES = ('dobson', 'ms', 'none')
@@ -279,6 +282,9 @@ def _sigma_dot(a, chi):
                         (a[...,0] + 1j*a[...,1]) * ca - a[...,2] * cb])
 
 
+_FIELD_AO_BLOCK = 256
+
+
 def field_derivative_ao(mol, ao, coords, mb='RMB', gauge_orig=None):
     """Derivative of the basis spinors with respect to the magnetic field.
 
@@ -293,8 +299,22 @@ def field_derivative_ao(mol, ao, coords, mb='RMB', gauge_orig=None):
     centre = numpy.zeros((n2c, 3))
     for ia, (_, _, p0, p1) in enumerate(mol.aoslice_2c_by_atom()):
         centre[p0:p1] = mol.atom_coord(ia)
-    london = gauge_orig is None
     out = numpy.zeros((3,) + ao.shape, dtype=numpy.complex128)
+    # every grid point is independent: short blocks of points, which fit into
+    # the cache, are shared among the threads
+    def block(p0):
+        points = slice(p0, p0 + _FIELD_AO_BLOCK)
+        _field_derivative_block(out[...,points,:], ao[...,points,:], coords[points],
+                                centre, mb, gauge_orig)
+    with ThreadPoolExecutor(lib.num_threads()) as pool:
+        list(pool.map(block, range(0, val.shape[-2], _FIELD_AO_BLOCK)))
+    return out
+
+
+def _field_derivative_block(out, ao, coords, centre, mb, gauge_orig):
+    with_grad = ao.ndim == 4
+    val = ao[:,0] if with_grad else ao
+    london = gauge_orig is None
     if london:
         # -(i/2) (R_k x r)_b, the same phase on large and small functions
         f = -.5j * numpy.cross(centre[None,:,:], coords[:,None,:])
@@ -324,7 +344,6 @@ def field_derivative_ao(mol, ao, coords, mb='RMB', gauge_orig=None):
                                           _sigma_dot(a, ao[:2,1+p]))
             else:
                 out[b,2:] += .5 * _sigma_dot(a, val[:2])
-    return out
 
 
 def _dot(mol, bra, ket, mask, shls_slice, ao_loc):
@@ -387,6 +406,89 @@ def _pair_rho(bra, ket, dm, with_tau=False):
     return rho
 
 
+def _density_factors(dm):
+    """c, u with dm = c u^+ for a Hermitian matrix, without the null space:
+    as many columns as occupied spinors for a ground state."""
+    n, u = numpy.linalg.eigh(dm)
+    keep = abs(n) > abs(n).max() * 1e-15
+    u = u[:,keep]
+    return u * n[keep], u
+
+
+def _grid_spinors(mol, ao, c, mask, shls_slice, ao_loc):
+    """ao (2, ncomp, ngrids, n) times c as (ncomp, 4, ncol, ngrids): the real
+    and imaginary parts of the two spin components, as in dks_orbital."""
+    c = numpy.asarray(c, order='C')
+    out = numpy.empty((ao.shape[1], 4, c.shape[1], ao.shape[2]))
+    for p in range(ao.shape[1]):
+        for s in (0, 1):
+            f = _dot_ao_dm(mol, ao[s,p], c, mask, shls_slice, ao_loc).T
+            out[p,2*s] = f.real
+            out[p,2*s+1] = f.imag
+    return out
+
+
+def _field_densities(bra, ket, with_tau, with_current):
+    """2 Re bra^+ (1, sigma) ket with gradients and tau, shape (4, nvar,
+    ngrids), and the current density Im(bra^+ d_p ket + ket^+ d_p bra)."""
+    ncomp = bra.shape[0]
+    def density(a, b):
+        return numpy.vstack([dks_orbital._real_rho(a, b)[None],
+                             dks_orbital._sigma_rho(a, b)])
+    rho = numpy.zeros((4, 5 if with_tau else ncomp, bra.shape[-1]))
+    rho[:,0] = 2 * density(bra[0], ket[0])
+    for p in range(1, ncomp):
+        rho[:,p] = 2 * (density(bra[p], ket[0]) + density(bra[0], ket[p]))
+        if with_tau:
+            rho[:,4] += density(bra[p], ket[p])
+    j = None
+    if with_current:
+        j = numpy.array([dks_orbital._imag_rho(bra[0], ket[p]) -
+                         dks_orbital._imag_rho(bra[p], ket[0]) for p in (1, 2, 3)])
+    return rho, j
+
+
+def _field_mat(mol, ao, ao1, w, wk, a, mask, shls_slice, ao_loc):
+    """Matrix M with M + M^+ = V^pot + V^ker of one block of spinor functions:
+
+    sum_p w_p d_p(Phi^+ Phi^(b) + h.c.) + sum_ip wk_ip d_p(Phi^+ sigma_i Phi)
+    + int a.j(Phi, Phi) (current density, a may be None).
+
+    ao and ao1 (2, ncomp, ngrids, n), w (nvar, ngrids), wk (3, nvar, ngrids),
+    all with the quadrature weights. All terms with the same bra are summed
+    before the matrix product.
+    """
+    ncomp = ao.shape[1]
+    # weights of the kernel term: half of the value part, because of + h.c.
+    wk = wk.copy()
+    wk[:,0] *= .5
+    wz = wk[2,:ncomp] + 0j
+    wf = wk[0,:ncomp] - 1j*wk[1,:ncomp]   # a <- b
+    wb = wk[0,:ncomp] + 1j*wk[1,:ncomp]   # b <- a
+    cur = numpy.zeros_like(wz)
+    if a is not None:
+        cur[1:4] = -.5j * a
+    mat = 0
+    for s, (diag, flip) in enumerate(((wz + cur, wf), (-wz + cur, wb))):
+        ket = _scale_ao(ao[s], diag)
+        ket += _scale_ao(ao[1-s], flip)
+        ket += _scale_ao(ao1[s], w[:ncomp] + 0j)
+        mat = mat + _dot(mol, ao[s,0], ket, mask, shls_slice, ao_loc)
+        if ncomp == 4:
+            bra = _scale_ao(ao[s,1:4], w[1:4])
+            mat += _dot(mol, bra, ao1[s,0], mask, shls_slice, ao_loc)
+        if len(w) == 5:
+            # tau: 1/2 sum_p (d_p Phi)^+ O (d_p Phi)
+            sz = .25 * wk[2,4] * (1 - 2*s) + 0j
+            sf = .25 * (wk[0,4] + 1j * (2*s - 1) * wk[1,4])
+            for p in (1, 2, 3):
+                ket = _scale_ao(ao[s,p], sz)
+                ket += _scale_ao(ao[1-s,p], sf)
+                ket += _scale_ao(ao1[s,p], .5 * w[4] + 0j)
+                mat += _dot(mol, ao[s,p], ket, mask, shls_slice, ao_loc)
+    return mat
+
+
 def _explicit_blksize(grids, n2c, ncomp, max_memory):
     '''Grid points per block of explicit_xc_matrices for max_memory (MB).
 
@@ -427,12 +529,9 @@ def explicit_xc_matrices(ni, mol, grids, xctype, vxc, kern, dm0, mb='RMB',
             raise ValueError('tau_gauge dobson needs the kernel of the current density')
     shls_slice = (0, mol.nbas)
     ao_loc = mol.ao_loc_2c()
-    dmll = numpy.array(dm0[:n2c,:n2c], order='C')
-    dmss = numpy.array(dm0[n2c:,n2c:], order='C')
+    ket0, bra0 = _density_factors(dm0)
     xll = numpy.zeros((3, n2c, n2c), dtype=numpy.complex128)
     xss = numpy.zeros_like(xll)
-    kll = numpy.zeros_like(xll)
-    kss = numpy.zeros_like(xll)
     density = []
     p1 = 0
     # block_loop sizes its blocks for the basis spinors alone; the field
@@ -452,33 +551,30 @@ def explicit_xc_matrices(ni, mol, grids, xctype, vxc, kern, dm0, mb='RMB',
                 a = .5 * numpy.cross(numpy.eye(3)[b], r)
                 for p in range(3):
                     ao1[b,:,1+p] += 1j * a[:,p,None] * ao[:,0]
-        nvar = kern.shape[0]
-        w = numpy.zeros((4, nvar, weight.size))
-        w[0] = vxc[:,p0:p1] * weight
+        w = vxc[:,p0:p1] * weight
         k = kern[:,:,p0:p1]
+        dobson = mgga and tau_gauge == 'dobson'
+        args = (mask, shls_slice, ao_loc)
+        if not mgga and ao_deriv == 0:
+            ao, ao1 = ao[:,None], ao1[:,:,None]
+        psi_l = _grid_spinors(mol, ao[:2], bra0[:n2c], *args)
+        psi_s = _grid_spinors(mol, ao[2:], bra0[n2c:], *args)
         for b in range(3):
-            xll[b] += _pair_mat(mol, ao[:2], ao1[b,:2], w, mask, shls_slice, ao_loc)
-            xss[b] += _pair_mat(mol, ao[2:], ao1[b,2:], w, mask, shls_slice, ao_loc)
-            rl = 2 * _pair_rho(ao[:2], ao1[b,:2], dmll, mgga).real
-            rs = 2 * _pair_rho(ao[2:], ao1[b,2:], dmss, mgga).real * c1**2
-            if return_density:
-                density.append((b, rl[0] + rs[0], rl[1:4] + sgn * rs[1:4]))
+            rl, jl = _field_densities(psi_l, _grid_spinors(mol, ao1[b,:2], ket0[:n2c], *args),
+                                      mgga, dobson)
+            rs, js = _field_densities(psi_s, _grid_spinors(mol, ao1[b,2:], ket0[n2c:], *args),
+                                      mgga, dobson)
+            rs *= c1**2
             m = rl[1:4] + sgn * rs[1:4]
-            wk = numpy.zeros_like(w)
-            wk[1:4] = numpy.einsum('ixg,xyg->iyg', m, k) * weight
-            kll[b] += _pair_mat(mol, ao[:2], ao[:2], wk, mask, shls_slice, ao_loc)
-            wk[1:4] *= sgn
-            kss[b] += _pair_mat(mol, ao[2:], ao[2:], wk, mask, shls_slice, ao_loc)
-            if mgga and tau_gauge == 'dobson':
-                j = _current(ao[:2], ao1[b,:2], dmll) + _current(ao1[b,:2], ao[:2], dmll)
-                j += (_current(ao[2:], ao1[b,2:], dmss) +
-                      _current(ao1[b,2:], ao[2:], dmss)) * c1**2
-                a = j * kcur[p0:p1] * weight
-                xll[b] += _current_mat(mol, ao[:2], a, mask, shls_slice, ao_loc)
-                xss[b] += _current_mat(mol, ao[2:], a, mask, shls_slice, ao_loc)
+            if return_density:
+                density.append((b, rl[0] + rs[0], m))
+            wk = lib.einsum('ixg,xyg->iyg', m, k) * weight
+            a = (jl + js * c1**2) * kcur[p0:p1] * weight if dobson else None
+            xll[b] += _field_mat(mol, ao[:2], ao1[b,:2], w, wk, a, *args)
+            xss[b] += _field_mat(mol, ao[2:], ao1[b,2:], w, sgn * wk, a, *args)
     vmat = numpy.zeros((3, n4c, n4c), dtype=numpy.complex128)
-    vmat[:,:n2c,:n2c] = xll + xll.conj().transpose(0, 2, 1) + kll
-    vmat[:,n2c:,n2c:] = (xss + xss.conj().transpose(0, 2, 1) + kss) * c1**2
+    vmat[:,:n2c,:n2c] = xll + xll.conj().transpose(0, 2, 1)
+    vmat[:,n2c:,n2c:] = (xss + xss.conj().transpose(0, 2, 1)) * c1**2
     if return_density:
         return vmat, density
     return vmat
@@ -552,20 +648,33 @@ def gen_vind(mf, mo_coeff, mo_occ, spin_density='betasigma', tau_gauge='dobson')
     if xctype == 'MGGA' and tau_gauge == 'dobson':
         kcur = current_kernel(ni, mol, mf.grids, mf.xc, dm0, vxc, max_memory)
 
+    grid_kernel = None
+    if kern is not None:
+        # kernel_response and current_response in the occupied orbitals
+        grid_kernel = dks_orbital.OrbitalKernel(
+            mol, mf.grids, kern, orbo, _spin_sign(spin_density), kcur,
+            max_memory=max_memory * .5)
+    orbo = numpy.asarray(orbo, order='C')
+    mo_bra = numpy.asarray(mo_coeff.conj().T, order='C')
+
     def vind(mo1):
-        dm1 = lib.einsum('pa,xai,qi->xpq', mo_coeff, mo1.reshape(-1, nmo, nocc),
-                         orbo.conj())
-        dm1 = dm1 + dm1.conj().transpose(0, 2, 1)
-        v1 = kernel_response(ni, mol, mf.grids, mf.xc, kern, dm1,
-                             spin_density, max_memory)
-        if kcur is not None:
-            v1 += current_response(ni, mol, mf.grids, kcur, dm1, max_memory)
-        if abs(hyb) > 1e-10:
-            v1 -= hyb * mf.get_k(mol, dm1, hermi=1)
-        if lr_exchange is not None:
-            v1 -= lr_exchange[0] * mf.get_k(mol, dm1, hermi=1,
-                                            omega=lr_exchange[1])
-        return lib.einsum('pa,xpq,qi->xai', mo_coeff.conj(), v1, orbo).ravel()
+        c1 = numpy.array([lib.dot(mo_coeff, numpy.asarray(x, order='C'))
+                          for x in mo1.reshape(-1, nmo, nocc)])
+        if grid_kernel is None:
+            v1 = numpy.zeros_like(c1, dtype=numpy.complex128)
+        else:
+            v1 = grid_kernel(c1)
+        if abs(hyb) > 1e-10 or lr_exchange is not None:
+            dm1 = numpy.array([lib.dot(x, orbo.conj().T) for x in c1])
+            dm1 = dm1 + dm1.conj().transpose(0, 2, 1)
+            vk = 0
+            if abs(hyb) > 1e-10:
+                vk = vk + hyb * mf.get_k(mol, dm1, hermi=1)
+            if lr_exchange is not None:
+                vk = vk + lr_exchange[0] * mf.get_k(mol, dm1, hermi=1,
+                                                    omega=lr_exchange[1])
+            v1 -= numpy.array([lib.dot(x, orbo) for x in vk])
+        return numpy.array([lib.dot(mo_bra, x) for x in v1]).ravel()
     return vind
 
 

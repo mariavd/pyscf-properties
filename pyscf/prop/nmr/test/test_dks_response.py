@@ -127,6 +127,42 @@ class TestDKSResponse(unittest.TestCase):
                 self.assertLess(abs(m.imag).max(), 1e-12*scale)
                 self.assertLess(abs(m - m.T).max(), 1e-12*scale)
 
+    def test_kernel_in_occupied_orbitals(self):
+        # OrbitalKernel gives V[D1] C0 of kernel_response and
+        # current_response, for arbitrary first-order orbitals and also when
+        # nothing is kept between calls.
+        from pyscf.prop.nmr.dks_orbital import OrbitalKernel
+        mf = self.lda
+        mol, ni = mf.mol, mf._numint
+        orbo = mf.mo_coeff[:,mf.mo_occ > 0]
+        rng = np.random.default_rng(4)
+        shape = (2, mf.mo_coeff.shape[1], orbo.shape[1])
+        x = rng.normal(size=shape) + 1j * rng.normal(size=shape)
+        c1 = mf.mo_coeff @ x
+        dm1 = c1 @ orbo.conj().T
+        dm1 = dm1 + dm1.conj().transpose(0, 2, 1)
+        for xc in ('lda,vwn', 'pbe', 'tpss'):
+            vxc, kern = dks.closed_shell_kernel(ni, mol, mf.grids, xc,
+                                                mf.make_rdm1(), with_vxc=True)
+            kcur = None
+            if xc == 'tpss':
+                kcur = dks.current_kernel(ni, mol, mf.grids, xc, mf.make_rdm1(), vxc)
+            for spin_density in dks.SPIN_DENSITIES:
+                with self.subTest(xc=xc, spin_density=spin_density):
+                    ref = dks.kernel_response(ni, mol, mf.grids, xc, kern, dm1,
+                                              spin_density)
+                    if kcur is not None:
+                        ref += dks.current_response(ni, mol, mf.grids, kcur, dm1)
+                    ref = mf.mo_coeff.conj().T @ (ref @ orbo)
+                    for mem, blksize in ((2000, None), (0, 560), (3, 1120)):
+                        op = OrbitalKernel(mol, mf.grids, kern, orbo,
+                                           dks._spin_sign(spin_density), kcur,
+                                           mem, blksize)
+                        for _ in range(2):
+                            v = mf.mo_coeff.conj().T @ op(c1)
+                            self.assertLess(abs(v - ref).max(), 1e-11 * abs(ref).max())
+                        self.assertLessEqual(op._cached, mem)
+
     def test_guards(self):
         mol = self.lda.mol
         with self.assertRaisesRegex(NotImplementedError, 'DKS'):
