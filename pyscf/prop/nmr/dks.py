@@ -78,6 +78,8 @@ the default of DIRAC. The two differ in the sign of the small-component
 part and give different shieldings.
 '''
 
+from concurrent.futures import ThreadPoolExecutor
+
 import numpy
 from pyscf import lib
 from pyscf.lib import logger
@@ -280,6 +282,9 @@ def _sigma_dot(a, chi):
                         (a[...,0] + 1j*a[...,1]) * ca - a[...,2] * cb])
 
 
+_FIELD_AO_BLOCK = 256
+
+
 def field_derivative_ao(mol, ao, coords, mb='RMB', gauge_orig=None):
     """Derivative of the basis spinors with respect to the magnetic field.
 
@@ -294,8 +299,22 @@ def field_derivative_ao(mol, ao, coords, mb='RMB', gauge_orig=None):
     centre = numpy.zeros((n2c, 3))
     for ia, (_, _, p0, p1) in enumerate(mol.aoslice_2c_by_atom()):
         centre[p0:p1] = mol.atom_coord(ia)
-    london = gauge_orig is None
     out = numpy.zeros((3,) + ao.shape, dtype=numpy.complex128)
+    # every grid point is independent: short blocks of points, which fit into
+    # the cache, are shared among the threads
+    def block(p0):
+        points = slice(p0, p0 + _FIELD_AO_BLOCK)
+        _field_derivative_block(out[...,points,:], ao[...,points,:], coords[points],
+                                centre, mb, gauge_orig)
+    with ThreadPoolExecutor(lib.num_threads()) as pool:
+        list(pool.map(block, range(0, val.shape[-2], _FIELD_AO_BLOCK)))
+    return out
+
+
+def _field_derivative_block(out, ao, coords, centre, mb, gauge_orig):
+    with_grad = ao.ndim == 4
+    val = ao[:,0] if with_grad else ao
+    london = gauge_orig is None
     if london:
         # -(i/2) (R_k x r)_b, the same phase on large and small functions
         f = -.5j * numpy.cross(centre[None,:,:], coords[:,None,:])
@@ -325,7 +344,6 @@ def field_derivative_ao(mol, ao, coords, mb='RMB', gauge_orig=None):
                                           _sigma_dot(a, ao[:2,1+p]))
             else:
                 out[b,2:] += .5 * _sigma_dot(a, val[:2])
-    return out
 
 
 def _dot(mol, bra, ket, mask, shls_slice, ao_loc):
