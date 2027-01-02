@@ -16,8 +16,8 @@ def hf_molecule(shift=(0., 0., 0.)):
                  basis='sto-3g', verbose=0)
 
 
-def converge(mf):
-    mf.run(conv_tol=1e-12, conv_tol_grad=1e-7)
+def converge(mf, conv_tol_grad=1e-7):
+    mf.run(conv_tol=1e-12, conv_tol_grad=conv_tol_grad)
     if not mf.converged:
         raise RuntimeError('SCF failed to converge')
     return mf
@@ -309,7 +309,9 @@ class TestDHFResponse(unittest.TestCase):
         def shielding(xyz):
             mol = gto.M(atom=list(zip(('O', 'F', 'H'), xyz)), basis='sto-3g',
                         verbose=0)
-            obj = converge(scf.dhf.DHF(mol)).NMR()
+            # A gradient of 1e-7 leaves errors of 4e-3 ppm, which cancel only
+            # if both orientations stop at the same SCF iteration.
+            obj = converge(scf.dhf.DHF(mol), conv_tol_grad=1e-9).NMR()
             obj.conv_tol = 1e-10
             return obj.kernel()
 

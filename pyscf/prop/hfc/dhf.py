@@ -34,6 +34,25 @@ warnings.warn('Module HFC is under testing')
 
 # TODO: 3 SCF for sx, sy, sz
 
+# Smallest component of the effective spin, relative to its length, for which
+# a column of the tensor can be taken from the determinant.
+MIN_SPIN_COMPONENT = 1e-3
+
+def check_effective_spin(effspin):
+    '''Column v of the tensor is the expectation value of the hyperfine
+    operator divided by component v of the effective spin. Without spin along
+    that axis the ratio is 0/0, or rounding noise over rounding noise.'''
+    size = numpy.linalg.norm(effspin)
+    missing = abs(effspin) <= MIN_SPIN_COMPONENT * size
+    if missing.any():
+        raise ValueError(
+            'The effective spin (%.2e, %.2e, %.2e) of the determinant has no component '
+            'along %s, so this routine cannot give the hyperfine tensor. Use '
+            'pyscf.prop.nmr.dhf_ku.PNMR(mol).zero_field(), which takes three '
+            'determinants, or converge the SCF with the spin along a direction '
+            'with three non-zero components.'
+            % (*effspin, ', '.join('xyz'[i] for i in numpy.where(missing)[0])))
+
 def make_h01(mol, atm_id):
     with mol.with_rinv_origin(mol.atom_coord(atm_id)):
         t1 = mol.intor('int1e_sa01sp_spinor', 3)
@@ -88,6 +107,7 @@ def kernel(hfcobj, with_gaunt=False, verbose=None):
         effspin = numpy.einsum('xij,ji->x', Sigma, dm0) * .5
         log.debug('atom %d Eff-spin %s', atm_id, effspin.real)
 
+        check_effective_spin(effspin.real)
         e01 = (e01 / effspin).real
         hfc.append(e01)
     return numpy.asarray(hfc)
