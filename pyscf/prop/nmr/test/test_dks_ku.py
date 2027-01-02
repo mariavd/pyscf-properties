@@ -53,6 +53,47 @@ class TestFunctional(unittest.TestCase):
         scale = abs(fb).max(axis=(0, 1, 2, 3))
         self.assertLess((abs(fa - fb).max(axis=(0, 1, 2, 3)) / scale).max(), 1e-9)
 
+    def test_number_of_spin_directions(self):
+        # few directions at points with a small spin polarization
+        if not HAVE_MCFUN:
+            self.skipTest('mcfun is not installed')
+        mf = magnetised(nh2(), 'lda,vwn', 'ncol', 'betasigma')
+        mol, ni = mf.mol, mf._numint
+        dm = mf.make_rdm1()
+        rho = np.concatenate([ni.density(mol, ao, dm, mask, 'GGA') for ao, mask, w, x
+                              in ni.block_loop(mol, mf.grids, len(dm), 1, with_s=True)], axis=-1)
+        use = np.where(rho[0,0] > 1e-9)[0][::80]
+        # the second half has a larger spin polarization, up to 0.87
+        rho, weight = np.concatenate([rho[...,use]] * 2, axis=-1), np.tile(mf.grids.weights[use], 2)
+        rho[1:,:,use.size:] *= 1.4
+        z = dks_ku.spin_polarization(rho)
+        self.assertLess(z.min(), .1)
+        self.assertGreater(z.max(), .7)
+        ni = dks_ku.NumInt()
+        ni.collinear = 'mcol'
+        new = ni.eval_tm('pbe', rho, 2, 'GGA', weight)
+        ref = ni.mcfun_eval_xc_adapter('pbe')('pbe', rho, deriv=2, xctype='GGA')
+        scale = abs(weight) * rho[0,0]
+        for a, b, tol in zip(new, ref, (1e-14, 1e-13, 1e-11)):
+            self.assertLess((abs(a - b) * scale).max(), tol)
+
+    def test_kernel_in_occupied_orbitals(self):
+        rng = np.random.default_rng(2)
+        for xc, collinear, spin_density in CASES:
+            mf = magnetised(nh2(), xc, collinear, spin_density)
+            obj = dks_ku._Response(mf)
+            obj._occ = mf.mo_occ > 0
+            co = mf.mo_coeff[:,obj._occ]
+            c1 = mf.mo_coeff.dot(rng.standard_normal((2,) + co.shape) +
+                                 1j * rng.standard_normal((2,) + co.shape)).transpose(1, 0, 2)
+            dm1 = np.array([c.dot(co.conj().T) for c in c1])
+            dm1 = dm1 + dm1.conj().transpose(0, 2, 1)
+            ref = dks_ku.kernel_matrices(mf, obj._kernel()[1], dm1).dot(co)
+            val = np.zeros_like(c1)
+            obj._add_kernel(c1, val)
+            self.assertGreater(abs(ref).max(), 1e-2)
+            self.assertLess(abs(val - ref).max() / abs(ref).max(), 1e-10)
+
     def test_collinear_functional_is_refused(self):
         mol = nh2()
         mf = dks_ku.scf_object(mol, 'lda,vwn')

@@ -239,7 +239,7 @@ class OrbitalKernel:
             kcur = None if self.kcur is None else self.kcur[p0:p1]
             for k in range(nset):
                 out = x[:,:,k]
-                self._potential(psi0, psi1[:,:,k], self.kern[:,:,p0:p1], kcur,
+                self._potential(psi0, psi1[:,:,k], self.kern[...,p0:p1], kcur,
                                 self.grids.weights[p0:p1], out)
             self._integrate(chi, x, res)
         v = numpy.empty((nset, 2*self.n2c, self.nocc), dtype=numpy.complex128)
@@ -250,3 +250,40 @@ class OrbitalKernel:
                     lib.dot(self.c2s[s].conj().T, numpy.asarray((f[2*s] + 1j*f[2*s+1]).T, order='C'))
                     for s in (0, 1))
         return v
+
+
+class OpenShellKernel(OrbitalKernel):
+    '''The same for a determinant with a spin density: kern is the kernel
+    (4, nvar, 4, nvar, ngrids) in (n, m) of pyscf.prop.nmr.dks_ku, and the
+    first-order charge density takes part.'''
+    def __init__(self, mol, grids, kern, orbo, sign, max_memory=2000, blksize=None):
+        OrbitalKernel.__init__(self, mol, grids, kern[0], orbo, sign, None,
+                               max_memory, blksize)
+        self.kern = kern
+
+    def _potential(self, psi0, psi1, kern, kcur, weight, out):
+        sc2 = (.5 / lib.param.LIGHT_SPEED)**2
+        nvar = self.nvar
+        factors = ((1., 1.), (sc2, self.sign * sc2))    # charge, spin
+        rho = numpy.zeros((4, nvar, weight.size))
+        for ls, (fn, fm) in enumerate(factors):
+            a, b = psi0[ls], psi1[ls]
+            rho[0,0] += 2 * fn * _real_rho(a[0], b[0])
+            rho[1:,0] += 2 * fm * _sigma_rho(a[0], b[0])
+            for p in range(1, self.ncomp):
+                rho[0,p] += 2 * fn * (_real_rho(a[p], b[0]) + _real_rho(a[0], b[p]))
+                rho[1:,p] += 2 * fm * (_sigma_rho(a[p], b[0]) + _sigma_rho(a[0], b[p]))
+        v = numpy.einsum('sxtyg,tyg->sxg', kern, rho) * weight
+        for ls, (fn, fm) in enumerate(factors):
+            src = psi0[ls].reshape(self.ncomp*4, self.nocc, -1)
+            w = []
+            for p in range(self.ncomp):
+                wp = _weights(fm * v[1:,p])
+                for s in range(4):
+                    wp[s,s] += fn * v[0,p]
+                w.append(wp)
+            # psi0 and its gradients, multiplying Phi^+
+            self._scale(src, numpy.concatenate(w, axis=1), out[ls,0])
+            # psi0, multiplying (d_p Phi)^+
+            for p in range(1, self.ncomp):
+                self._scale(src[:4], w[p], out[ls,p])

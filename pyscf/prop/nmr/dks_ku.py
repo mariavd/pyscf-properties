@@ -51,10 +51,10 @@ from scipy.linalg import blas
 from pyscf import lib, dft
 from pyscf.lib import logger
 from pyscf.dft import dks as dks_scf
-from pyscf.dft import r_numint, xc_deriv
+from pyscf.dft import gen_grid, r_numint, xc_deriv
 from pyscf.prop.nmr import dhf as dhf_nmr
 from pyscf.prop.nmr import dks as dks_nmr
-from pyscf.prop.nmr import dhf_ku
+from pyscf.prop.nmr import dhf_ku, dks_orbital
 
 SCHEMES = ('ncol', 'mcol')
 
@@ -73,6 +73,30 @@ def _spin_weighted(w, a):
     out[1] = (w[1] + 1j*w[2])[:,None] * a[0]
     out[1] += (w[0] - w[3])[:,None] * a[1]
     return out
+
+
+# Grid points with fewer electrons than this (density times weight) are left
+# out of the average over the spin directions.
+POINT_CUTOFF = 1e-15
+# Largest relative spin polarization (see spin_polarization) for which this
+# number of spin directions gives the average of the full number. The
+# errors, weighted with the grid, are below 1e-13 for potential and kernel.
+DIRECTIONS = ((.1, 50), (.2, 110), (.4, 194), (.6, 302), (.7, 434))
+
+
+def spin_polarization(rho):
+    '''Size of the spin density relative to the density at each grid point:
+    the larger one of |m|/n and |grad m| / max(|grad n|, 2 k_F n). The
+    average of the functional over the spin directions converges like a
+    power series in this number.'''
+    n = abs(rho[0,0]) + 1e-300
+    z = numpy.linalg.norm(rho[1:,0], axis=0) / n
+    if rho.shape[1] > 1:
+        dm = numpy.sqrt((rho[1:,1:4]**2).sum(axis=(0, 1)))
+        dn = numpy.linalg.norm(rho[0,1:4], axis=0)
+        kf = (3 * numpy.pi**2)**(1./3) * n**(4./3)
+        z = numpy.maximum(z, dm / numpy.maximum(dn, 2 * kf))
+    return z
 
 
 class NumInt(r_numint.RNumInt):
@@ -101,16 +125,30 @@ class NumInt(r_numint.RNumInt):
         rho[1:4] += sgn * c1**2 * rhos[1:4]
         return rho.reshape(4, -1, rho.shape[-1])
 
-    def eval_tm(self, xc_code, rho, deriv=1, xctype=None):
+    def eval_tm(self, xc_code, rho, deriv=1, xctype=None, weight=None):
         '''Energy per particle and derivatives of the energy density with
         respect to rho (4, nvar, ngrids): vxc (4, nvar, ngrids) and, for
-        deriv=2, fxc (4, nvar, 4, nvar, ngrids).'''
+        deriv=2, fxc (4, nvar, 4, nvar, ngrids). With the weights of the
+        grid points, those without electrons (POINT_CUTOFF) are skipped in
+        the multicollinear form.'''
         if xctype is None:
             xctype = self._xc_type(xc_code)
         if self.collinear == 'mcol':
-            r = rho[:,0] if xctype == 'LDA' else rho
-            out = self.mcfun_eval_xc_adapter(xc_code)(xc_code, r, deriv=deriv, xctype=xctype)
-            return out[0], out[1], (out[2] if deriv > 1 else None)
+            ngrids = rho.shape[-1]
+            keep = None
+            if weight is not None:
+                keep = numpy.where(abs(rho[0,0] * weight) > POINT_CUTOFF)[0]
+                if 0 < keep.size < ngrids:
+                    rho = rho[...,keep]
+                else:
+                    keep = None
+            out = self._multicollinear(xc_code, rho, deriv, xctype)
+            if keep is not None:
+                for k, x in enumerate(out):
+                    if x is not None:
+                        out[k] = numpy.zeros(x.shape[:-1] + (ngrids,))
+                        out[k][...,keep] = x
+            return tuple(out)
         if self.collinear != 'ncol':
             raise ValueError("collinear must be 'ncol' or 'mcol', not %r" % self.collinear)
         if xctype != 'LDA':
@@ -144,6 +182,32 @@ class NumInt(r_numint.RNumInt):
         for i in range(1, 4):
             fxc[i,0,i,0] += t
         return out[0], vxc, fxc
+
+    def _multicollinear(self, xc_code, rho, deriv, xctype):
+        '''Average over the spin directions. Points with a small spin
+        polarization need fewer directions than spin_samples.'''
+        z = spin_polarization(rho)
+        groups = []
+        low = -1.
+        for high, samples in DIRECTIONS:
+            if samples < self.spin_samples:
+                groups.append((samples, numpy.where((z > low) & (z <= high))[0]))
+                low = high
+        groups.append((self.spin_samples, numpy.where(~(z <= low))[0]))
+        r = rho[:,0] if xctype == 'LDA' else rho
+        out = [None] * 3
+        for samples, idx in groups:
+            if idx.size == 0:
+                continue
+            ni = self.copy()
+            ni.spin_samples = samples
+            val = ni.mcfun_eval_xc_adapter(xc_code)(
+                xc_code, numpy.array(r[...,idx]), deriv=deriv, xctype=xctype)
+            for k in range(deriv + 1):
+                if out[k] is None:
+                    out[k] = numpy.zeros(val[k].shape[:-1] + (rho.shape[-1],))
+                out[k][...,idx] = val[k]
+        return out
 
     def potential_matrix(self, mol, ao, w, mask):
         '''sum_s int w[s] . (Phi^+ O_s Phi and its gradient) for a real
@@ -197,7 +261,7 @@ class NumInt(r_numint.RNumInt):
                                        with_s=n4c != mol.nao_2c()):
                 for i, dm in enumerate(dms):
                     rho = self.density(mol, ao, dm, mask, xctype)
-                    exc, vxc = self.eval_tm(xc_code, rho, 1, xctype)[:2]
+                    exc, vxc = self.eval_tm(xc_code, rho, 1, xctype, weight)[:2]
                     den = rho[0,0] * weight
                     nelec[i] += den.sum()
                     excsum[i] += den.dot(exc)
@@ -298,7 +362,7 @@ def cache_kernel(mf, dm0=None, deriv=2):
                              with_s=dm0.shape[0] != mol.nao_2c()):
         rho.append(ni.density(mol, ao, dm0, mask, xctype))
     rho = numpy.concatenate(rho, axis=-1)
-    return ni.eval_tm(mf.xc, rho, deriv, xctype)[1:]
+    return ni.eval_tm(mf.xc, rho, deriv, xctype, mf.grids.weights)[1:]
 
 
 def kernel_matrices(mf, fxc, dms):
@@ -327,7 +391,23 @@ def kernel_matrices(mf, fxc, dms):
     return vmat
 
 
-def explicit_xc_matrices(mf, vxc, fxc, dm0, mb='RMB', gauge_orig=None):
+def _potential_matrices(mf, vxc):
+    '''Matrix of the potential vxc (4, nvar, ngrids).'''
+    mol = mf.mol
+    ni = mf._numint
+    n4c = mf.mo_coeff.shape[0]
+    vmat = numpy.zeros((n4c, n4c), dtype=numpy.complex128)
+    p1 = 0
+    for ao, mask, weight, coords \
+            in ni.block_loop(mol, mf.grids, n4c, 0 if ni._xc_type(mf.xc) == 'LDA' else 1,
+                             _max_memory(mf), with_s=n4c != mol.nao_2c()):
+        p0, p1 = p1, p1 + weight.size
+        vmat += ni.potential_matrix(mol, ao, vxc[...,p0:p1] * weight, mask)
+    return vmat
+
+
+def explicit_xc_matrices(mf, vxc, fxc, dm0, mb='RMB', gauge_orig=None,
+                         with_potential=True):
     '''Exchange-correlation terms of the field-dependent basis for a
     density matrix with a spin density, for the three field directions:
 
@@ -336,7 +416,8 @@ def explicit_xc_matrices(mf, vxc, fxc, dm0, mb='RMB', gauge_orig=None):
 
     O = (1, Omega) and rho^(b) = 2 Re sum D_lk Phi_k^+ O Phi_l^(b), the
     density and spin density that the basis derivatives make with dm0.
-    Returns vpot and vker, each (3, n, n); vker is None if fxc is. For a density matrix in the
+    Returns vpot and vker, each (3, n, n); vker is None if fxc is, vpot is
+    None without with_potential. For a density matrix in the
     two-component spinor basis: London orbitals without small components
     (mb is not used).'''
     mol = mf.mol
@@ -369,22 +450,30 @@ def explicit_xc_matrices(mf, vxc, fxc, dm0, mb='RMB', gauge_orig=None):
         ws = w.copy()
         ws[1:4] *= sgn
         for b in range(3):
-            xll[b] += dks_nmr._pair_mat(mol, ao[:2], ao1[b,:2], w, mask, shls_slice, ao_loc)
+            if with_potential:
+                xll[b] += dks_nmr._pair_mat(mol, ao[:2], ao1[b,:2], w, mask, shls_slice,
+                                            ao_loc)
+                if not two_c:
+                    xss[b] += dks_nmr._pair_mat(mol, ao[2:], ao1[b,2:], ws, mask,
+                                                shls_slice, ao_loc)
+            if fxc is None:
+                continue
             rho1 = 2 * dks_nmr._pair_rho(ao[:2], ao1[b,:2], dmll).real
             if not two_c:
-                xss[b] += dks_nmr._pair_mat(mol, ao[2:], ao1[b,2:], ws, mask, shls_slice,
-                                            ao_loc)
                 rhos = 2 * dks_nmr._pair_rho(ao[2:], ao1[b,2:], dmss).real * c1**2
                 rho1[0] += rhos[0]
                 rho1[1:4] += sgn * rhos[1:4]
-            if fxc is not None:
-                wk = numpy.einsum('sxtyg,tyg->sxg', fxc[...,p0:p1], rho1) * weight
-                vker[b] += ni.potential_matrix(mol, ao, wk, mask)
-    vpot = numpy.zeros_like(vker)
+            wk = numpy.einsum('sxtyg,tyg->sxg', fxc[...,p0:p1], rho1) * weight
+            vker[b] += ni.potential_matrix(mol, ao, wk, mask)
+    if fxc is None:
+        vker = None
+    if not with_potential:
+        return None, vker
+    vpot = numpy.zeros((3,) + dm0.shape, dtype=numpy.complex128)
     vpot[:,:n2c,:n2c] = xll + xll.conj().transpose(0, 2, 1)
     if not two_c:
         vpot[:,n2c:,n2c:] = (xss + xss.conj().transpose(0, 2, 1)) * c1**2
-    return vpot, (None if fxc is None else vker)
+    return vpot, vker
 
 
 class _Response(dhf_ku._Response):
@@ -397,7 +486,7 @@ class _Response(dhf_ku._Response):
         '''vxc and fxc of the reference, kept on the SCF object. deriv=1:
         only vxc is needed.'''
         mf = self._scf
-        cache = mf.__dict__.setdefault('_ku_cache', {})
+        cache = self._cache()
         if 'kernel' not in cache and (deriv == 2 or 'vxc' not in cache):
             vxc, fxc = cache_kernel(mf, deriv=deriv)
             cache['vxc'] = vxc
@@ -415,11 +504,13 @@ class _Response(dhf_ku._Response):
         if vxc is None or (mb == 'RKB' and gauge_orig is not None):
             return numpy.zeros((2, 3, n4c, n4c), dtype=numpy.complex128)
         key = ('explicit', mb, None if gauge_orig is None else tuple(gauge_orig))
-        cache = mf._ku_cache
-        if key not in cache or (with_kernel and cache[key][1] is None):
-            cache[key] = explicit_xc_matrices(mf, vxc, fxc if with_kernel else None,
-                                              mf.make_rdm1(), mb, gauge_orig)
-        return cache[key]
+        cache = self._cache()
+        vpot, vker = cache.get(key, (None, None))
+        if vpot is None or (with_kernel and vker is None):
+            new = explicit_xc_matrices(mf, vxc, fxc if with_kernel else None,
+                                       mf.make_rdm1(), mb, gauge_orig, vpot is None)
+            cache[key] = vpot, vker = (new[0] if vpot is None else vpot, new[1])
+        return vpot, vker
 
     def _fock_base(self, dm0, gauge_orig):
         '''One-electron and Coulomb terms and the scaled exact exchange.'''
@@ -455,7 +546,7 @@ class _Response(dhf_ku._Response):
         occ = mf.mo_occ > 0
         co = mf.mo_coeff[:,occ]
         w = (co * mf.mo_energy[occ]).dot(co.conj().T)
-        f1 = dhf_ku._Response.get_fock(self, dm0, self.gauge_orig)
+        f1 = dhf_ku._Response.get_fock(self, None, self.gauge_orig)
         h1 = dhf_ku._Response.get_fock(self, numpy.zeros_like(dm0), self.gauge_orig)
         vpot = self._explicit_xc(self.gauge_orig, with_kernel=False)[0]
         s1 = self.get_ovlp(mf.mol)
@@ -465,19 +556,47 @@ class _Response(dhf_ku._Response):
 
     def gen_vind(self, mf, mo_coeff, mo_occ):
         '''Induced potential: Coulomb, scaled exact exchange and the
-        kernel in (n, m).'''
+        kernel in (n, m). The orbitals are those of the reference.'''
         _check_method(mf)
-        orbo = mo_coeff[:,mo_occ > 0]
-        nmo = mo_coeff.shape[1]
-        nocc = orbo.shape[1]
+        if mf is not self._scf or mo_coeff is not mf.mo_coeff or mo_occ is not mf.mo_occ:
+            raise ValueError('gen_vind is for the orbitals of the reference')
+        self._occ = mo_occ > 0
+        return self._vind
 
-        def vind(mo1):
-            dm1 = lib.einsum('pa,xai,qi->xpq', mo_coeff, mo1.reshape(-1, nmo, nocc),
-                             orbo.conj())
-            dm1 = dm1 + dm1.conj().transpose(0, 2, 1)
-            v1 = self.induced_potential(dm1)
-            return lib.einsum('pa,xpq,qi->xai', mo_coeff.conj(), v1, orbo).ravel()
-        return vind
+    def _exact_exchange(self):
+        return _check_method(self._scf)[1]
+
+    def _add_kernel(self, c1, v1):
+        mf = self._scf
+        fxc = self._kernel()[1]
+        if fxc is None:
+            return
+        cache = self._cache()
+        if 'orbital_kernel' not in cache:
+            # only points where the kernel acts
+            keep = numpy.where(fxc.any(axis=(0, 1, 2, 3)))[0]
+            grids = lib.StreamObject()
+            grids.coords = mf.grids.coords[keep]
+            grids.weights = mf.grids.weights[keep]
+            grids.cutoff = mf.grids.cutoff
+            grids.non0tab = gen_grid.make_mask(mf.mol, grids.coords, cutoff=grids.cutoff)
+            # three determinants are treated together
+            cache['orbital_kernel'] = dks_orbital.OpenShellKernel(
+                mf.mol, grids, fxc[...,keep], mf.mo_coeff[:,self._occ],
+                dks_nmr._spin_sign(mf._numint.spin_density),
+                max_memory=_max_memory(mf) / 6)
+        v1 += cache['orbital_kernel'](c1)
+
+    def _zero_field_fock(self):
+        '''Fock matrix from the potential that _kernel keeps.'''
+        mf = self._scf
+        dm0 = mf.make_rdm1()
+        vxc = self._kernel(1)[0]
+        vj, vk = mf.get_jk(mf.mol, dm0, hermi=1)
+        vhf = self._coulomb_exchange(vj, vk)
+        if vxc is not None:
+            vhf = vhf + _potential_matrices(mf, vxc)
+        return mf.get_fock(vhf=vhf, dm=dm0)
 
     def induced_potential(self, dm1):
         mf = self._scf
