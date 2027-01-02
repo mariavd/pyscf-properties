@@ -214,6 +214,13 @@ class TestOpenShellDKS(unittest.TestCase):
         self.assertLess(abs(shifted.hfc - self.obj.hfc).max(), 1e-5)
         self.assertLess(abs(shifted.sigma_orb - self.obj.sigma_orb).max(), 1e-4)
 
+    def test_tilted_direction(self):
+        r = self.obj.tilted_direction_check()
+        self.assertAlmostEqual(r['spin_length'], 1, 5)
+        self.assertLess(r['g'], 1e-5)
+        self.assertLess(r['hfc'].max(), 1e-2)
+        self.assertLess(r['sigma_orb_relative'].max(), 2e-3)
+
 
 class TestHigherSpinDKS(unittest.TestCase):
     def test_triplet(self):
