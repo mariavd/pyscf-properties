@@ -65,7 +65,6 @@ molecules at the relativistic level" (GIMIC project, 25 December 2026).
 
 from functools import reduce
 import numpy
-from scipy.sparse.linalg import LinearOperator, gmres
 from pyscf import lib, scf
 from pyscf.lib import logger
 from pyscf.data import nist
@@ -209,6 +208,8 @@ def giao_density_coulomb(mol, dm):
     vanishes for a closed shell, which is why pyscf.prop.nmr.dhf has no such
     term; an open shell carries a current at zero field and needs it.'''
     from pyscf.scf import _vhf
+    if not dm.any():
+        return numpy.zeros((3,)+dm.shape, dtype=numpy.complex128)
     c1 = .5 / lib.param.LIGHT_SPEED
     n2c = dm.shape[0] // 2
     dmll = dm[:n2c,:n2c].copy()
@@ -239,6 +240,8 @@ def rmb_coulomb_correction(mol, dm, key='giao'):
     only, since the time-odd part has no charge density.'''
     from pyscf.scf import _vhf
     from pyscf.scf.dhf import time_reversal_matrix
+    if not dm.any():
+        return numpy.zeros((3,)+dm.shape, dtype=numpy.complex128)
     c1 = .5 / lib.param.LIGHT_SPEED
     n2c = dm.shape[0] // 2
     tdm = time_reversal_matrix(mol, dm)
@@ -321,6 +324,151 @@ def unmix(directions, values):
     return numpy.tensordot(numpy.linalg.inv(m), numpy.asarray(values), axes=1)
 
 
+def _induced_potentials(objs, mo1s):
+    '''Virtual and occupied rows of the induced potential for the first-order
+    orbitals mo1s[i], shape (nset_i, nmo, nocc), of the determinants objs[i].
+    All density matrices share one evaluation of the two-electron integrals.'''
+    c1s, dm1 = [], []
+    for obj, mo1 in zip(objs, mo1s):
+        c = obj._scf.mo_coeff
+        co = numpy.asarray(c[:,obj._occ], order='C')
+        mo1 = numpy.asarray(mo1).reshape(-1, c.shape[1], co.shape[1])
+        c1 = numpy.array([lib.dot(c, numpy.asarray(x, order='C')) for x in mo1])
+        d = numpy.array([lib.dot(x, co.conj().T) for x in c1])
+        c1s.append(c1)
+        dm1.append(d + d.conj().transpose(0, 2, 1))
+    mf = objs[0]._scf
+    dm1 = numpy.concatenate(dm1)
+    vj, vk = mf.get_jk(mf.mol, dm1, hermi=1,
+                       with_k=any(obj._exact_exchange() for obj in objs))
+    if vk is None:
+        vk = numpy.zeros_like(vj)
+    out = []
+    p1 = 0
+    for obj, c1 in zip(objs, c1s):
+        p0, p1 = p1, p1 + len(c1)
+        c = obj._scf.mo_coeff
+        co = numpy.asarray(c[:,obj._occ], order='C')
+        v = obj._coulomb_exchange(vj[p0:p1], vk[p0:p1])
+        v1 = numpy.array([lib.dot(x, co) for x in v])
+        obj._add_kernel(c1, v1)
+        bra = numpy.asarray(c.conj().T, order='C')
+        out.append(numpy.array([lib.dot(bra, x) for x in v1]))
+    return out
+
+
+def _hessians(objs, vs):
+    '''hessian(v) for pairs of a determinant and a vector. Vectors of the
+    same determinant are treated together.'''
+    groups = []
+    for i, obj in enumerate(objs):
+        for g in groups:
+            if objs[g[0]] is obj:
+                g.append(i)
+                break
+        else:
+            groups.append([i])
+    xs = [numpy.concatenate([objs[g[0]]._unpack(vs[i]) for i in g]) for g in groups]
+    out = [None] * len(objs)
+    for g, x, v1 in zip(groups, xs, _induced_potentials([objs[g[0]] for g in groups], xs)):
+        obj = objs[g[0]]
+        for k, i in enumerate(g):
+            out[i] = obj._pack(obj._gap * x[k,obj._vir] + v1[k,obj._vir])
+    return out
+
+
+def _solve(objs, bs, modes, tol=1e-10, max_cycle=200):
+    '''Solve hessian(x) = b in the complement of the columns of modes (or
+    None) for several determinants or right-hand sides in lockstep. Returns
+    a list of x and relative residual.'''
+    dinv = [obj._pack((1 / obj._gap) * (1 + 1j)) for obj in objs]
+
+    def proj(k, v):
+        if modes[k] is None:
+            return v
+        return v - modes[k].dot(modes[k].T.dot(v))
+
+    def op(x, idx):
+        hv = _hessians([objs[k] for k in idx], [proj(k, v) for k, v in zip(idx, x)])
+        y = []
+        for k, v, h in zip(idx, x, hv):
+            h = dinv[k] * proj(k, h)
+            if modes[k] is not None:
+                h = h + modes[k].dot(modes[k].T.dot(v))
+            y.append(h)
+        return numpy.array(y)
+    pb = [proj(k, b) for k, b in enumerate(bs)]
+    rhs = numpy.array([d * b for d, b in zip(dinv, pb)])
+    x = dhf_nmr._gmres_lockstep(op, rhs, tol, max_restarts=max_cycle)[0]
+    x = [proj(k, v) for k, v in enumerate(x)]
+    todo = [k for k, b in enumerate(rhs) if b.any()]
+    res = [0.] * len(objs)
+    if todo:
+        for k, h in zip(todo, _hessians([objs[k] for k in todo], [x[k] for k in todo])):
+            res[k] = (numpy.linalg.norm(dinv[k] * (proj(k, h) - pb[k]))
+                      / numpy.linalg.norm(rhs[k]))
+    return list(zip(x, res))
+
+
+def _soft_modes(objs, tol=1e-8):
+    '''soft_modes of several determinants.'''
+    modes, dinv = [], []
+    for obj in objs:
+        gen = [obj._pack(x) for x in obj._spin_rotations()]
+        u, sv, _ = numpy.linalg.svd(numpy.array(gen).T, full_matrices=False)
+        if sv[1] < 1e-3:
+            raise RuntimeError('No spin-rotation modes found: is this an open shell?')
+        modes.append(u[:,:2])
+        dinv.append(obj._pack((1 / obj._gap) * (1 + 1j)))
+    ws = [None] * len(objs)
+    active = list(range(len(objs)))
+    for it in range(8):
+        hvs = _hessians([objs[i] for i in active for k in range(2)],
+                        [modes[i][:,k] for i in active for k in range(2)])
+        todo, rhs, worst = [], [], 0
+        for n, i in enumerate(active):
+            hv = numpy.array(hvs[2*n:2*n+2]).T
+            w, r = numpy.linalg.eigh(modes[i].T.dot(hv))
+            modes[i], hv = modes[i].dot(r), hv.dot(r)
+            ws[i] = w
+            # residual in units of the orbital rotation it would cause
+            res = numpy.linalg.norm(dinv[i][:,None] * (hv - modes[i] * w))
+            if not res < tol:
+                worst = max(worst, res)
+                todo.append(i)
+                rhs += [-hv[:,0], -hv[:,1]]
+        active = todo
+        if not active:
+            break
+        # correction in the complement of the current vectors
+        # (Jacobi-Davidson with shift zero): well conditioned
+        sol = _solve([objs[i] for i in active for k in range(2)], rhs,
+                     [modes[i] for i in active for k in range(2)], tol=1e-4)
+        for n, i in enumerate(active):
+            vecs = [modes[i][:,k] + sol[2*n+k][0] for k in range(2)]
+            modes[i] = numpy.linalg.qr(numpy.array(vecs).T)[0]
+    else:
+        raise RuntimeError('Spin-rotation modes not converged: residual %.1e' % worst)
+    for w in ws:
+        if abs(w).max() > SOFT_MODE_MAX:
+            raise RuntimeError('Spin-rotation modes not found: lowest Hessian '
+                               'values %s hartree' % w)
+    return list(zip(modes, ws))
+
+
+def torque_free_responses(objs, tol=1e-10, max_cycle=200):
+    '''torque_free_response of several determinants of one molecule. The
+    equations are independent, but share the two-electron integrals.'''
+    for obj in objs:
+        obj._setup()
+    soft = _soft_modes(objs)
+    start = [obj._torque_free_rhs(modes) for obj, (modes, w) in zip(objs, soft)]
+    sol = _solve(objs, [b for f, b, aux in start], [modes for modes, w in soft],
+                 tol, max_cycle)
+    return [obj._finish_response(f, b, modes, w, x, res, tol, aux)
+            for obj, (f, b, aux), (modes, w), (x, res) in zip(objs, start, soft, sol)]
+
+
 class _Response(dhf_nmr.NMR):
     '''Linear response of one Kramers-unrestricted determinant.'''
 
@@ -329,11 +477,30 @@ class _Response(dhf_nmr.NMR):
     def _check_method(self, mf):
         dhf_nmr._check_method(mf)
 
+    def _cache(self):
+        '''Intermediates of the determinant, kept on the SCF object as long
+        as its orbitals are the same.'''
+        mf = self._scf
+        cache = mf.__dict__.get('_ku_cache')
+        if cache is None or cache['orbitals'] is not mf.mo_coeff:
+            cache = mf._ku_cache = {'orbitals': mf.mo_coeff}
+        return cache
+
     def get_fock(self, dm0=None, gauge_orig=None):
-        if dm0 is None:
-            dm0 = self._scf.make_rdm1()
+        '''First-order Fock matrix at fixed density matrix (default: that of
+        the determinant, for which it is calculated only once).'''
         if gauge_orig is None:
             gauge_orig = self.gauge_orig
+        if dm0 is None:
+            cache = self._cache()
+            key = ('fock', dhf_nmr._balance(self.mb),
+                   None if gauge_orig is None else tuple(gauge_orig))
+            if key not in cache:
+                cache[key] = self._get_fock(self._scf.make_rdm1(), gauge_orig)
+            return cache[key].copy()
+        return self._get_fock(dm0, gauge_orig)
+
+    def _get_fock(self, dm0, gauge_orig):
         h1 = self._fock_base(dm0, gauge_orig)
         if gauge_orig is None:
             h1 = h1 + giao_density_coulomb(self.mol, dm0)
@@ -359,7 +526,7 @@ class _Response(dhf_nmr.NMR):
         occ = mf.mo_occ > 0
         co = mf.mo_coeff[:,occ]
         w = (co * mf.mo_energy[occ]).dot(co.conj().T)
-        f1 = self.get_fock(dm0)
+        f1 = self.get_fock()
         h1 = self.get_fock(numpy.zeros_like(dm0))
         s1 = self.get_ovlp(mf.mol)
         e1 = .5 * numpy.einsum('xij,ji->x', h1 + f1, dm0) - numpy.einsum('xij,ji->x', s1, w)
@@ -371,7 +538,6 @@ class _Response(dhf_nmr.NMR):
         self._vir = ~self._occ
         dhf_nmr._spinor_masks(mf.mol, mf.mo_coeff, mf.mo_occ, mf.mo_energy)
         self._gap = mf.mo_energy[self._vir][:,None] - mf.mo_energy[self._occ]
-        self._vind = self.gen_vind(mf, mf.mo_coeff, mf.mo_occ)
         self._shape = (self._vir.sum(), self._occ.sum())
 
     def _with_setup(self):
@@ -390,40 +556,27 @@ class _Response(dhf_nmr.NMR):
     def hessian(self, v):
         '''Orbital Hessian on the virtual-occupied rotations, stored as real
         and imaginary parts. It is symmetric in this representation.'''
-        x = self._unpack(v)
-        v1 = self._vind(x).reshape(x.shape[1:])[self._vir]
-        return self._pack(self._gap * x[0,self._vir] + v1)
+        return _hessians([self], [v])[0]
 
     def solve(self, b, modes=None, tol=1e-10, max_cycle=200):
         '''Solve hessian(x) = b in the complement of the orthonormal columns
         of modes. Returns x and the relative residual.'''
-        dinv = self._pack((1 / self._gap) * (1 + 1j))
+        return _solve([self], [b], [modes], tol, max_cycle)[0]
 
-        def proj(v):
-            if modes is None:
-                return v
-            return v - modes.dot(modes.T.dot(v))
+    def _exact_exchange(self):
+        '''Fraction of exact exchange.'''
+        return 1
 
-        def op(v):
-            y = dinv * proj(self.hessian(proj(v)))
-            if modes is not None:
-                y = y + modes.dot(modes.T.dot(v))
-            return y
-        n = b.size
-        aop = LinearOperator((n, n), dtype=float, matvec=op)
-        pb = proj(b)
-        norm = numpy.linalg.norm(pb)
-        if norm == 0:
-            return numpy.zeros(n), 0.
-        try:
-            x, info = gmres(aop, dinv * pb, rtol=tol, atol=0, restart=min(n, 100),
-                            maxiter=max_cycle)
-        except TypeError:  # SciPy < 1.12
-            x, info = gmres(aop, dinv * pb, tol=tol, atol=0, restart=min(n, 100),
-                            maxiter=max_cycle)
-        x = proj(x)
-        res = numpy.linalg.norm(dinv * (proj(self.hessian(x)) - pb)) / numpy.linalg.norm(dinv * pb)
-        return x, res
+    def _coulomb_exchange(self, vj, vk):
+        return vj - self._exact_exchange() * vk
+
+    def _add_kernel(self, c1, v1):
+        '''Add the contribution of an exchange-correlation kernel to v1, the
+        induced potentials of the first-order orbitals c1 times the occupied
+        orbitals.'''
+
+    def _vind(self, mo1):
+        return _induced_potentials([self], [mo1])[0].ravel()
 
     def induced_potential(self, dm1):
         '''Change of the Fock matrix for the Hermitian change dm1 of the
@@ -452,31 +605,7 @@ class _Response(dhf_nmr.NMR):
         '''The two rotations of the magnetisation: orthonormal vectors (n, 2)
         and their Hessian eigenvalues. Started from the spin rotations
         -i/2 Sigma_v and refined to the near-null space of the Hessian.'''
-        gen = [self._pack(x) for x in self._spin_rotations()]
-        u, sv, _ = numpy.linalg.svd(numpy.array(gen).T, full_matrices=False)
-        if sv[1] < 1e-3:
-            raise RuntimeError('No spin-rotation modes found: is this an open shell?')
-        modes = u[:,:2]
-        dinv = self._pack((1 / self._gap) * (1 + 1j))
-        for it in range(8):
-            hv = numpy.array([self.hessian(modes[:,k]) for k in range(2)]).T
-            w, r = numpy.linalg.eigh(modes.T.dot(hv))
-            modes, hv = modes.dot(r), hv.dot(r)
-            # residual in units of the orbital rotation it would cause
-            res = numpy.linalg.norm(dinv[:,None] * (hv - modes * w))
-            if res < tol:
-                break
-            # correction in the complement of the current vectors
-            # (Jacobi-Davidson with shift zero): well conditioned
-            vecs = [modes[:,k] + self.solve(-hv[:,k], modes, tol=1e-4)[0]
-                    for k in range(2)]
-            modes, _ = numpy.linalg.qr(numpy.array(vecs).T)
-        else:
-            raise RuntimeError('Spin-rotation modes not converged: residual %.1e' % res)
-        if abs(w).max() > SOFT_MODE_MAX:
-            raise RuntimeError('Spin-rotation modes not found: lowest Hessian '
-                               'values %s hartree' % w)
-        return modes, w
+        return _soft_modes([self], tol)[0]
 
     def rhs(self):
         '''Right-hand sides for the field along x, y, z and the fixed
@@ -484,8 +613,7 @@ class _Response(dhf_nmr.NMR):
         mf = self._scf
         c = mf.mo_coeff
         co = c[:,self._occ]
-        dm0 = mf.make_rdm1()
-        h1 = lib.einsum('xpq,pi,qj->xij', self.get_fock(dm0), c.conj(), co)
+        h1 = lib.einsum('xpq,pi,qj->xij', self.get_fock(), c.conj(), co)
         s1 = lib.einsum('xpq,pi,qj->xij', self.get_ovlp(mf.mol), c.conj(), co)
         hs = h1 - s1 * mf.mo_energy[self._occ]
         occ_part = numpy.zeros_like(h1)
@@ -501,13 +629,15 @@ class _Response(dhf_nmr.NMR):
         the response contains no rotation of the spin, which belongs to the
         temperature-dependent part. Returns f (unit vector, close to the
         magnetisation), mo1 with shape (nmo, nocc) and diagnostics.'''
-        self._setup()
-        modes, w = self.soft_modes()
+        return torque_free_responses([self], tol, max_cycle)[0]
+
+    def _torque_free_rhs(self, modes):
+        '''Field direction without a torque and its right-hand side.'''
         rhs, occ_part = self.rhs()
         # SCF gradient with the constraint on the spin direction, split
         # into the two soft rotations and the rest
         mf = self._scf
-        grad = self._pack(reduce(numpy.dot, (mf.mo_coeff[:,self._vir].conj().T, mf.get_fock(),
+        grad = self._pack(reduce(numpy.dot, (mf.mo_coeff[:,self._vir].conj().T, self._zero_field_fock(),
                                              mf.mo_coeff[:,self._occ])))
         grad_soft = numpy.linalg.norm(modes.T.dot(grad))
         grad_rest = numpy.linalg.norm(grad - modes.dot(modes.T.dot(grad)))
@@ -521,7 +651,12 @@ class _Response(dhf_nmr.NMR):
         if f.dot(m) < 0:
             f = -f
         b = f.dot(rhs)
-        x, res = self.solve(b, modes, tol, max_cycle)
+        return f, b, {'occ_part': occ_part, 'grad_soft': grad_soft,
+                      'grad_rest': grad_rest, 'sv': sv}
+
+    def _finish_response(self, f, b, modes, w, x, res, tol, aux):
+        '''First-order orbitals and diagnostics from the solution x.'''
+        mf = self._scf
         if self.gauge_orig is None:
             # The component along the spin rotations is not fixed by the
             # equations. It is zero for the first-order orbitals in the
@@ -538,16 +673,19 @@ class _Response(dhf_nmr.NMR):
         if not res < max(tol, 1e-12) * 1e3:
             raise RuntimeError('Open-shell response not converged: relative '
                                'residual %.1e' % res)
-        mo1 = self._unpack(x)[0] + numpy.einsum('x,xpi->pi', f, occ_part)
+        mo1 = self._unpack(x)[0] + numpy.einsum('x,xpi->pi', f, aux['occ_part'])
         info = {'spin_constraint': numpy.asarray(getattr(mf, 'spin_constraint', numpy.zeros(3))).tolist(),
-                'scf_gradient_spin_rotation': float(grad_soft),
-                'scf_gradient_rest': float(grad_rest),
+                'scf_gradient_spin_rotation': float(aux['grad_soft']),
+                'scf_gradient_rest': float(aux['grad_rest']),
                 'soft_mode_energies': w.tolist(),
-                'torque_singular_values': sv.tolist(),
+                'torque_singular_values': aux['sv'].tolist(),
                 'residual_torque': float(numpy.linalg.norm(modes.T.dot(b))),
                 'field': f.tolist(),
                 'relative_residual': float(res)}
         return f, mo1, info
+
+    def _zero_field_fock(self):
+        return self._scf.get_fock()
 
     def shielding(self, f, mo1):
         '''sigma[K, moment] in ppm for the field direction f.'''
@@ -735,9 +873,9 @@ class PNMR(lib.StreamObject):
         s = effective_spin(mol)
         self.zero_field()
         self.mo1, self.info, fields, cols = [], [], [], []
-        for i in range(3):
-            obj = self.response(i)
-            f, mo1, info = obj.torque_free_response(self.conv_tol, self.max_cycle_cphf)
+        objs = [self.response(i) for i in range(3)]
+        results = torque_free_responses(objs, self.conv_tol, self.max_cycle_cphf)
+        for i, (obj, (f, mo1, info)) in enumerate(zip(objs, results)):
             cols.append(obj.shielding(f, mo1))
             fields.append(f)
             self.mo1.append(mo1)

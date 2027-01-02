@@ -92,6 +92,27 @@ class TestOpenShellDHF(unittest.TestCase):
         x, res = obj.solve(rhs[1], modes)
         self.assertLess(abs(x - x_ref).max(), 1e-6)
 
+    def test_determinants_together_or_alone(self):
+        for i in range(3):
+            obj = self.obj.response(i)
+            f, mo1, info = obj.torque_free_response()
+            self.assertLess(abs(f - self.obj.fields[i]).max(), 1e-10)
+            self.assertLess(abs(mo1 - self.obj.mo1[i]).max(), 1e-7)
+
+    def test_cache_follows_the_orbitals(self):
+        mf = self.obj.mfs[0]
+        obj = self.obj.response(0)
+        f0 = obj.get_fock()
+        self.assertLess(abs(f0 - obj.get_fock(mf.make_rdm1())).max(), 1e-12)
+        c = mf.mo_coeff
+        try:
+            mf.mo_coeff = self.obj.mfs[1].mo_coeff
+            f1 = obj.get_fock()
+            self.assertLess(abs(f1 - obj.get_fock(mf.make_rdm1())).max(), 1e-12)
+            self.assertGreater(abs(f1 - f0).max(), 1e-6)
+        finally:
+            mf.mo_coeff = c
+
     def test_orbital_shielding(self):
         s = self.obj.sigma_orb
         self.assertTrue(np.allclose(np.diag(s[0]), [307.863, -673.655, 130.716], atol=5e-3))

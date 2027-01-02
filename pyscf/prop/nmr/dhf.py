@@ -697,6 +697,8 @@ scf.dhf.UHF.NMR = lib.class_as_method(NMR)
 
 
 def _call_rmb_vhf1(mol, dm, key='giao'):
+    if not dm.any():
+        return numpy.zeros((2,3)+dm.shape, dtype=numpy.complex128)
     c1 = .5 / lib.param.LIGHT_SPEED
     n2c = dm.shape[0] // 2
     dmll = dm[:n2c,:n2c].copy()
@@ -729,6 +731,8 @@ def _call_rmb_vhf1(mol, dm, key='giao'):
     return vj, vk
 
 def _call_giao_vhf1(mol, dm):
+    if not dm.any():
+        return numpy.zeros((2,3)+dm.shape, dtype=numpy.complex128)
     c1 = .5 / lib.param.LIGHT_SPEED
     n2c = dm.shape[0] // 2
     dmll = dm[:n2c,:n2c].copy()
