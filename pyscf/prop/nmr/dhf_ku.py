@@ -59,6 +59,19 @@ the splitting, so it holds where the splitting is small against kT; kernel
 warns otherwise. A determinant along a direction that is not a principal
 axis of the splitting is held there by the constraint of constrain_spin.
 
+Heavy elements: an isolated doublet has the same energy for every direction
+of its spin, but that of a determinant depends on the direction, in second
+order of the spin-orbit coupling. The energies of the spin rotations
+(soft_mode_energies in info) then differ from zero: 1e-4 hartree in TeH2+,
+2e-3 in BiH2, 4e-3 in PoH2+. They do not enter the results, which are still
+useful: a determinant along a tilted direction differs from the prediction
+of the three determinants by 0.1 to 0.3 % of the largest element of
+sigma_orb of the heavy atom in TeH2+, and by 1 to 2 % in BiH2 and PoH2+.
+Above SOFT_MODE_MAX kernel stops, above SOFT_MODE_WARN it warns. The energy is a
+poor measure of the accuracy: with only 2e-4 hartree, SeH2+ opened to 150
+degrees has an error of 2.4 %. PNMR.tilted_direction_check measures it, for
+the cost of one more determinant.
+
 Derivation and checks: "Magnetically induced currents of open-shell
 molecules at the relativistic level" (GIMIC project, 25 December 2026).
 '''
@@ -73,8 +86,15 @@ from pyscf.prop.nmr import dhf as dhf_nmr
 
 PAULI = numpy.array([[[0, 1], [1, 0]], [[0, -1j], [1j, 0]], [[1, 0], [0, -1]]])
 KB_HARTREE = nist.BOLTZMANN / nist.HARTREE2J
-# Largest energy (hartree) accepted for a spin-rotation mode.
-SOFT_MODE_MAX = 1e-4
+# Largest energy (hartree) accepted for a spin-rotation mode. It is never part
+# of the results. Tested up to 3.6e-3 (PoH2+); real excitations start at 3e-2
+# to 1e-1 in the molecules tested.
+SOFT_MODE_MAX = 5e-3
+# Energy of a spin-rotation mode above which kernel warns.
+SOFT_MODE_WARN = 1e-3
+# Smallest overlap of the modes with the rotations of the spin: 1 in light
+# molecules, 0.73 in PoH2+, below 0.1 for a rotation of a degenerate orbital.
+SOFT_MODE_OVERLAP = .5
 
 
 def effective_spin(mol):
@@ -412,13 +432,14 @@ def _solve(objs, bs, modes, tol=1e-10, max_cycle=200):
 
 def _soft_modes(objs, tol=1e-8):
     '''soft_modes of several determinants.'''
-    modes, dinv = [], []
+    modes, dinv, start = [], [], []
     for obj in objs:
         gen = [obj._pack(x) for x in obj._spin_rotations()]
         u, sv, _ = numpy.linalg.svd(numpy.array(gen).T, full_matrices=False)
         if sv[1] < 1e-3:
             raise RuntimeError('No spin-rotation modes found: is this an open shell?')
         modes.append(u[:,:2])
+        start.append(u[:,:2])
         dinv.append(obj._pack((1 / obj._gap) * (1 + 1j)))
     ws = [None] * len(objs)
     active = list(range(len(objs)))
@@ -449,11 +470,33 @@ def _soft_modes(objs, tol=1e-8):
             modes[i] = numpy.linalg.qr(numpy.array(vecs).T)[0]
     else:
         raise RuntimeError('Spin-rotation modes not converged: residual %.1e' % worst)
-    for w in ws:
-        if abs(w).max() > SOFT_MODE_MAX:
-            raise RuntimeError('Spin-rotation modes not found: lowest Hessian '
-                               'values %s hartree' % w)
+    for u, q, w in zip(start, modes, ws):
+        _check_soft_modes(u, q, w)
     return list(zip(modes, ws))
+
+
+def _check_soft_modes(start, modes, w):
+    '''Are the modes with the Hessian values w rotations of the spin, the
+    vectors start, and is their energy in the tested range?'''
+    overlap = numpy.linalg.svd(start.T.dot(modes))[1].min()
+    if overlap < SOFT_MODE_OVERLAP:
+        raise RuntimeError(
+            'The lowest modes of the orbital Hessian (%.1e and %.1e hartree) are not '
+            'rotations of the spin: overlap %.2f, at least %.2f is needed. The '
+            'usual reason is an orbitally degenerate or nearly degenerate ground '
+            'state (linear radicals with a Pi state, atoms with an open p or d '
+            'shell), which one determinant per spin direction cannot describe. '
+            'Check the orbital energies and the occupation; such a state needs '
+            'a multi-reference method.' % (w[0], w[1], overlap, SOFT_MODE_OVERLAP))
+    if abs(w).max() > SOFT_MODE_MAX:
+        raise RuntimeError(
+            'Rotating the spin of the determinant changes the energy too much: '
+            'Hessian values %.1e and %.1e hartree, limit SOFT_MODE_MAX = %.1e. '
+            'The results were tested only below this limit. Possible reasons: '
+            'strong spin-orbit coupling, a large zero-field splitting, or an SCF '
+            'solution that is not the ground state. Check the SCF solution. To '
+            'continue, raise pyscf.prop.nmr.dhf_ku.SOFT_MODE_MAX and measure the '
+            'error with PNMR.tilted_direction_check().' % (w[0], w[1], SOFT_MODE_MAX))
 
 
 def torque_free_responses(objs, tol=1e-10, max_cycle=200):
@@ -722,6 +765,10 @@ class PNMR(lib.StreamObject):
         sigma_curie   [K, b, v] in ppm at the temperature
         fields        fields[i]: field direction used with determinant i
         mo1, info     first-order orbitals of determinant i for fields[i], diagnostics
+        tilted        result of tilted_direction_check, if asked for
+
+    Set check_tilted = True to run tilted_direction_check at the end of
+    kernel(): a measure of the accuracy for about a third more time.
     '''
 
     def __init__(self, mol, temperature=298.15):
@@ -737,6 +784,7 @@ class PNMR(lib.StreamObject):
         self.scf_conv_tol_grad = 1e-8
         self.uhf = None              # optional converged UHF used as the start
         self.axes = 'principal'      # magnetisation directions of the determinants
+        self.check_tilted = False    # measure the error with a fourth determinant
         self.mfs = None
         self._keys = set(self.__dict__.keys())
 
@@ -832,11 +880,16 @@ class PNMR(lib.StreamObject):
         s = effective_spin(mol)
         a1 = [[hyperfine_expectation(mf, k) for k in range(mol.natm)] for mf in self.mfs]
         self.hfc_reduced = unmix(self.directions, a1).transpose(1, 0, 2) / s
+        self.hfc = self.hfc_reduced * self._hfc_unit()[:,None,None]
+        return self.hfc
+
+    def _hfc_unit(self):
+        '''hfc / hfc_reduced of each nucleus.'''
+        mol = self.mol
         au2mhz = nist.HARTREE2J / nist.PLANCK * 1e-6
         nuc_mag = .5 * nist.E_MASS / nist.PROTON_MASS
         fac = numpy.array([get_nuc_g_factor(mol.atom_symbol(k)) for k in range(mol.natm)])
-        self.hfc = self.hfc_reduced * (fac * nuc_mag * nist.ALPHA**2 * au2mhz)[:,None,None]
-        return self.hfc
+        return fac * nuc_mag * nist.ALPHA**2 * au2mhz
 
     def zero_field_splitting(self):
         '''Estimate of the zero-field splitting from the energies of the
@@ -899,6 +952,13 @@ class PNMR(lib.StreamObject):
         self.sigma_curie = (-s * (s + 1) / (6 * kt) * nist.ALPHA**2 * 1e6
                             * numpy.einsum('bu,kuv->kbv', self.g, self.hfc_reduced))
         self.sigma = self.sigma_orb + self.sigma_curie
+        w = max(abs(numpy.array(info['soft_mode_energies'])).max() for info in self.info)
+        if w > SOFT_MODE_WARN:
+            log.warn('Rotating the spin changes the energy of a determinant by up to %.1e '
+                     'hartree (Hessian value), a sign of strong spin-orbit coupling. In tests '
+                     'with such values (BiH2, PoH2+) the error was 1 to 2 %% of the largest '
+                     'element of sigma_orb for the heavy atom and up to about 10 ppm for its '
+                     'hydrogen atoms. Set check_tilted = True to measure it.', w)
         if self.verbose >= logger.NOTE:
             log.note('g tensor [field, spin]\n%s', self.g)
             for k in range(mol.natm):
@@ -906,7 +966,58 @@ class PNMR(lib.StreamObject):
                          k, mol.atom_symbol(k), numpy.trace(self.hfc[k]) / 3,
                          numpy.trace(self.sigma_orb[k]) / 3, numpy.trace(self.sigma_curie[k]) / 3,
                          numpy.trace(self.sigma[k]) / 3, self.temperature)
+        if self.check_tilted:
+            self.tilted_direction_check()
         return self.sigma
+
+    def tilted_direction_check(self, direction=(1, 1, 1)):
+        '''How well do the three determinants describe other directions of the
+        spin? One more determinant is converged with the magnetisation along
+        direction (in the axes of reference_axes). For an exact effective
+        spin its energy derivative, hyperfine fields and orbital shielding
+        follow linearly from g, hfc and sigma_orb. The differences come from
+        higher orders of the spin-orbit coupling and estimate the error of
+        these tensors. Call it after kernel().
+
+        Returns a dictionary (also self.tilted) with the largest differences:
+            direction    direction of the effective spin
+            spin_length  length of the effective spin, 1 without error
+            g            in units of g
+            hfc          for each atom, in MHz
+            sigma_orb    for each atom, in ppm
+            *_relative   relative to the largest element of the tensor
+        '''
+        if getattr(self, 'sigma_orb', None) is None:
+            raise RuntimeError('Run kernel() first')
+        log = logger.new_logger(self, self.verbose)
+        mol = self.mol
+        s = effective_spin(mol)
+        u = numpy.asarray(direction, float).dot(self.reference_axes)
+        mf = self._reference(u / numpy.linalg.norm(u),
+                             self._start() if self.uhf is None else self.uhf)
+        e = numpy.linalg.solve(self.spin_tensor, self._magnetisation(mf))
+        length = numpy.linalg.norm(e)
+        e = e / length
+        obj = self._response(mf)
+        dg = obj.energy_derivative() * (2 / s) - self.g.dot(e)
+        a = numpy.array([hyperfine_expectation(mf, k) for k in range(mol.natm)]) / s
+        da = a - numpy.einsum('u,kuv->kv', e, self.hfc_reduced)
+        (f, mo1, info), = torque_free_responses([obj], self.conv_tol, self.max_cycle_cphf)
+        ds = obj.shielding(f, mo1) - numpy.einsum('b,kbv->kv', f, self.sigma_orb)
+        r = {'direction': e, 'spin_length': length, 'g': abs(dg).max(),
+             'hfc': abs(da * self._hfc_unit()[:,None]).max(axis=1),
+             'sigma_orb': abs(ds).max(axis=1)}
+        r['g_relative'] = r['g'] / abs(self.g).max()
+        r['hfc_relative'] = abs(da).max(axis=1) / abs(self.hfc_reduced).max(axis=(1, 2))
+        r['sigma_orb_relative'] = r['sigma_orb'] / abs(self.sigma_orb).max(axis=(1, 2))
+        self.tilted = r
+        log.note('Spin along a tilted direction, largest difference from the three determinants '
+                 '(%% of the largest element): g %.1e (%.2g %%)', r['g'], r['g_relative'] * 100)
+        for k in range(mol.natm):
+            log.note('atom %d %s: A %.1e MHz (%.2g %%), sigma_orb %.1e ppm (%.2g %%)',
+                     k, mol.atom_symbol(k), r['hfc'][k], r['hfc_relative'][k] * 100,
+                     r['sigma_orb'][k], r['sigma_orb_relative'][k] * 100)
+        return r
 
     def density_response(self):
         '''dD/dB_x,y,z in the four-component AO basis, combined linearly from

@@ -1,5 +1,7 @@
 """Open-shell (Kramers-unrestricted) DHF: g, hyperfine tensors, shieldings."""
+import io
 import unittest
+from unittest import mock
 
 import numpy as np
 from pyscf import gto, lib, scf
@@ -91,6 +93,68 @@ class TestOpenShellDHF(unittest.TestCase):
         x_ref = v[:,keep].dot(v[:,keep].T.dot(rhs[1]) / w[keep])
         x, res = obj.solve(rhs[1], modes)
         self.assertLess(abs(x - x_ref).max(), 1e-6)
+
+    def test_modes_are_not_spin_rotations(self):
+        # One electron in the degenerate 2p shell. Turning the orbital costs no
+        # energy, so the energies of the modes give no warning; the modes of
+        # the determinants along y and z are not rotations of the spin.
+        mol = gto.M(atom='F', charge=4, spin=1, basis='sto-3g', verbose=0)
+        obj = dhf_ku.PNMR(mol)
+        obj.verbose = 0
+        obj.zero_field()
+        soft = []
+        check = dhf_ku._check_soft_modes
+        with mock.patch.object(dhf_ku, '_check_soft_modes', lambda *args: soft.append(args)):
+            for i in range(3):
+                obj.response(i)._with_setup().soft_modes()
+        self.assertLess(max(abs(w).max() for _, _, w in soft), 1e-8)
+        for args in soft[1:]:
+            with self.assertRaisesRegex(RuntimeError, 'not rotations of the spin'):
+                check(*args)
+        with self.assertRaisesRegex(RuntimeError, 'not rotations of the spin'):
+            obj.kernel()
+
+    def test_limits_of_the_mode_energies(self):
+        obj = dhf_ku.PNMR(self.mol)
+        obj.mfs, obj.reference_axes = self.obj.mfs, self.obj.reference_axes
+        obj.verbose, obj.stdout = lib.logger.WARN, io.StringIO()
+        obj.kernel()
+        self.assertEqual(obj.stdout.getvalue(), '')
+        self.assertLess(abs(obj.sigma - self.obj.sigma).max(), 1e-7)
+        with mock.patch.object(dhf_ku, 'SOFT_MODE_WARN', 1e-12):
+            obj.kernel()
+        self.assertIn('Rotating the spin changes the energy', obj.stdout.getvalue())
+        with mock.patch.object(dhf_ku, 'SOFT_MODE_MAX', 1e-12):
+            with self.assertRaisesRegex(RuntimeError, 'raise pyscf.prop.nmr.dhf_ku.SOFT_MODE_MAX'):
+                obj.kernel()
+
+    def test_tilted_direction(self):
+        obj = dhf_ku.PNMR(self.mol)
+        with self.assertRaisesRegex(RuntimeError, 'kernel'):
+            obj.tilted_direction_check()
+        obj.mfs, obj.reference_axes = self.obj.mfs, self.obj.reference_axes
+        obj.verbose, obj.stdout = lib.logger.NOTE, io.StringIO()
+        obj.check_tilted = True
+        obj.kernel()
+        self.assertIn('Spin along a tilted direction', obj.stdout.getvalue())
+        self.assertLess(abs(obj.sigma - self.obj.sigma).max(), 1e-7)
+        r = obj.tilted
+        self.assertAlmostEqual(r['spin_length'], 1, 6)
+        self.assertLess(r['g'], 1e-6)
+        self.assertLess(r['hfc'].max(), 1e-3)
+        self.assertLess(r['sigma_orb'].max(), .2)
+        self.assertLess(r['sigma_orb_relative'].max(), 5e-4)
+        # errors of the tensors are found
+        obj.verbose = 0
+        unit = obj._hfc_unit()
+        obj.g = obj.g + np.diag([1e-3, 0, 0])
+        obj.hfc_reduced = obj.hfc_reduced + 1e-2 * np.diag([0, 1., 0])
+        obj.sigma_orb = obj.sigma_orb + np.diag([0, 0, 5.])
+        r = obj.tilted_direction_check()
+        e = r['direction']
+        self.assertAlmostEqual(r['g'], 1e-3 * e[0], 6)
+        self.assertTrue(np.allclose(r['hfc'], abs(unit) * 1e-2 * e[1], rtol=1e-2))
+        self.assertTrue(np.allclose(r['sigma_orb'], 5 / 3**.5, atol=.2))
 
     def test_determinants_together_or_alone(self):
         for i in range(3):
